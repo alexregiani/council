@@ -7,6 +7,33 @@ description: Put any question, document, spreadsheet, contract, or codebase to A
 
 You set the task, choose the right mode, and start the run. You do not answer the task yourself: an answer from you would steer the others.
 
+## 0. Interactive Picker (Whenever Options Aren't Already Specified)
+
+If the user invoked `$council` / `/council` without explicitly specifying mode, preset, or flags, **do not ask them to type CLI flags**. Immediately call the interactive multiple-choice question tool (`ask_question` / `AskUserQuestion`) so they can click their selections:
+
+1. **Mode:**
+   - `Adversarial Tribunal (Recommended)` — Orthogonal specialists cross-examine each other on a Shared Blackboard + decoupled Arbiter synthesizes one deliverable + Human Escalation Cards
+   - `Classic Council` — 3 independent full answers, bias-corrected peer scoring, confrontation, best answer wins
+2. **Specialist Panel / Preset:**
+   - `Lawyers (contracts & redlines)` — `--preset lawyers`
+   - `Accountants (GAAP/IFRS & forensic audit)` — `--preset accountants`
+   - `Engineers (architecture, code & security)` — `--preset implementation`
+   - `Strategy (product, GTM & investment red-team)` — `--preset strategy`
+   - `Self-Improve (audit & upgrade Council itself)` — runs `council self-improve`
+   - `General / No preset (or custom roles)` — Classic Council default or ask for custom roles
+3. **Options** *(multi-select)*:
+   - `Quota failover (Recommended)` — `--failover`
+   - `Web search` — `--web`
+   - `Quick early exit (Classic mode only)` — `--quick`
+   - `Skip 4-axis rubric (Tribunal mode only)` — `--no-rubric`
+4. **Model Roster** *(ask only if the user hasn't mentioned models)*:
+   - `Default: GPT-6.3 + CL Personal + Gemini (Recommended)` — uses default `seats.json`
+   - `Single provider / 3 different models` — ask which provider, write a temp `cases/<name>/seats.json`, pass `--seats-file`
+   - `Same model ×3` — ask which model, write a temp `cases/<name>/seats.json`, pass `--seats-file`
+   - `Custom cross-provider mix` — ask which models, write a temp `cases/<name>/seats.json`, pass `--seats-file`
+
+Once the user clicks their choices, proceed straight to Step 1 (or straight to `node bin/council.ts self-improve` if they picked **Self-Improve**).
+
 ## Choose the Right Mode
 
 - **`council` (default — Best Answer Wins):** Best for open decisions, writing, strategic recommendations, or architecture proposals where you want 3 independent complete answers, bias-corrected peer scoring, confrontation, and one crisp winner (plus optional `--preset` / `## Roles`).

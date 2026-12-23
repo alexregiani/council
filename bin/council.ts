@@ -2,14 +2,14 @@
 // (best answer wins) or Adversarial Blackboard Tribunal mode (orthogonal roles + decoupled arbiter).
 //
 //   node bin/council.ts start <case> [--mode council|tribunal] [--preset lawyers|accountants|implementation|strategy|self-improve|custom]
-//                                    [--perspective "..."] [--role "Title::Lens::Mandate"] [--web] [--failover] [--quick] [--no-rubric]
+//                                    [--perspective "..."] [--role "Title::Lens::Mandate"] [--seats-file <path>] [--web] [--failover] [--quick] [--no-rubric]
 //   node bin/council.ts self-improve [--focus "..."] [--no-web] [--failover] [--dry-run] [--no-rubric]
 //   node bin/council.ts resume <case>
 //   node bin/council.ts presets
 //   node bin/council.ts install-global
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { deliver, failed } from "../lib/briefs.ts";
 import { hold } from "../lib/council.ts";
@@ -87,6 +87,7 @@ type StartOpts = {
   preset?: string;
   perspective?: string;
   roles: string[];
+  seatsFile?: string;
   failover: boolean;
   quick: boolean;
   noRubric: boolean;
@@ -99,7 +100,9 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   if (!existsSync(file)) throw new Error(`Write ${file} first. It holds the task.`);
   const parsed = readCase(readFileSync(file, "utf8"));
   const { title, criteria } = parsed;
-  const config = JSON.parse(readFileSync(join(root, "seats.json"), "utf8")) as SeatsConfig;
+  const seatsPath = opts.seatsFile ? resolve(opts.seatsFile) : join(root, "seats.json");
+  if (!existsSync(seatsPath)) throw new Error(`Seats config not found: ${seatsPath}`);
+  const config = JSON.parse(readFileSync(seatsPath, "utf8")) as SeatsConfig;
   const { seats, arbiter, fallbacks } = config;
   const rosterCheck = validateRoster(config);
   await checkT3(root);
@@ -339,6 +342,7 @@ const main = async (): Promise<void> => {
       preset: { type: "string" },
       perspective: { type: "string" },
       focus: { type: "string" },
+      "seats-file": { type: "string" },
       role: { type: "string", multiple: true, default: [] },
     },
   });
@@ -363,6 +367,7 @@ const main = async (): Promise<void> => {
       mode: values.mode,
       preset: values.preset,
       perspective: values.perspective,
+      seatsFile: values["seats-file"],
       roles: values.role,
     });
   }
