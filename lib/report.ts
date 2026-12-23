@@ -1,18 +1,19 @@
 // The result as a page to look at and as text for an agent to read. Only here do the names come back.
 import { Marked } from "marked";
-import type { Result, Round, TribunalResult } from "./types.ts";
+import type { QuoteMatch, Result, Round, TribunalIssue, TribunalResult } from "./types.ts";
 
 const points = (score: number): number => Math.round(Math.max(0, Math.min(100, score)));
 const short = (name: string): string => name.split(" ")[0];
 const listed = (names: string[]): string =>
   names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 
-const verdict = ({ standings, close, names }: Result): string => {
+const verdict = ({ standings, close, names, stoppedEarly }: Result): string => {
   const [first, second] = standings;
+  const earlyNote = stoppedEarly ? " Stopped early after Round 2 under --quick (unanimous high-confidence consensus)." : "";
   if (standings.length === 2) {
     return close
-      ? "Only two answers were left, and their authors do not agree on which is better. Read both."
-      : "Only two answers were left, and both authors would give you this one.";
+      ? `Only two answers were left, and their authors do not agree on which is better. Read both.${earlyNote}`
+      : `Only two answers were left, and both authors would give you this one.${earlyNote}`;
   }
   const ahead = points(first.final) > points(second.final);
   const why = ahead
@@ -22,7 +23,7 @@ const verdict = ({ standings, close, names }: Result): string => {
       : first.pickedBy.length > second.pickedBy.length
         ? ", but more of the others would give you this one"
         : "";
-  return `${points(first.final)} points, against ${points(second.final)} for ${names[second.seat]}${why}.${close ? " A close call, so read both." : ""}`;
+  return `${points(first.final)} points, against ${points(second.final)} for ${names[second.seat]}${why}.${close ? " A close call, so read both." : ""}${earlyNote}`;
 };
 
 const agreement = ({ agreed }: Result): string => {
@@ -32,30 +33,59 @@ const agreement = ({ agreed }: Result): string => {
     : "They still come to different conclusions.";
 };
 
-const warnings = ({ absent, names, standings }: Result): string[] => [
+const warnings = ({ absent, replaced = [], names, standings }: Result): string[] => [
   ...absent.map(({ seat, reason }) => {
     const wrote = standings.some((each) => each.seat === seat) ? " Its last answer stayed in the race." : "";
-    return `${names[seat]} had to stop before the end: ${reason}${wrote}`;
+    return `${names[seat] ?? seat} had to stop before the end: ${reason}${wrote}`;
   }),
+  ...replaced.map(
+    ({ originalSeat, replacementSeat, reason }) =>
+      `Failover: ${names[replacementSeat] ?? replacementSeat} replaced ${names[originalSeat] ?? originalSeat} (${reason}).`,
+  ),
   ...(standings[0].wrongFor.length === 0
     ? []
     : [`${listed(standings[0].wrongFor.map((id) => names[id]))} would not rely on this answer, although it came out best.`]),
 ];
 
-const HOW = `Each score comes only from the other AIs, never from the author, and is evened out for strict and lenient raters. Being right counts for half. Nobody knew whose answer they were rating. It is what AIs think of each other's work, not proof: AIs from different companies still make some of the same mistakes.`;
+const councilHow = (seatCount: number): string =>
+  seatCount === 2
+    ? "Each score comes only from the other AI, never from the author. With two raters, strictness bias cannot be separated from answer quality. Being right counts for half. Nobody knew whose answer they were rating. It is what AIs think of each other's work, not proof: AIs from different companies still make some of the same mistakes."
+    : "Each score comes only from the other AIs, never from the author, and is evened out for strict and lenient raters. Being right counts for half. Nobody knew whose answer they were rating. It is what AIs think of each other's work, not proof: AIs from different companies still make some of the same mistakes.";
 
-const TRIBUNAL_HOW = `Each panelist worked blind under an orthogonal specialist lens, cross-examined anonymized peer claims under forced-falsification rules, and filed evidence-gated rebuttals. A decoupled Arbiter evaluated the anonymized Blackboard without knowing which company wrote which argument.`;
+const TRIBUNAL_HOW =
+  "Each panelist worked blind under an orthogonal specialist lens, cross-examined anonymized peer claims under grounded evidence gates, and filed evidence-gated rebuttals on contested items. A decoupled Arbiter evaluated the anonymized Blackboard without knowing which company, model, or role wrote which argument.";
 
 const TAKEN = { right: "Accepted", "partly right": "Accepted in part", wrong: "Turned down" } as const;
+
+const quoteMatchLabel = (quote: string, match?: QuoteMatch): string => {
+  if (!quote.trim()) return "";
+  if (!match) return "";
+  if (match.kind === "exact") return `text match: exact (${match.file ?? "dossier"})`;
+  if (match.kind === "excerpts") {
+    return `text match: excerpts (${match.file ?? "dossier"}${match.omitted ? `; omitted: "${match.omitted}"` : ""})`;
+  }
+  return "text match: not found";
+};
+
+const peerSummaryText = (iss: TribunalIssue): string => {
+  const c = iss.peerCounts;
+  const r2 = `${c.verify}V/${c.strengthen}S/${c.challenge}C`;
+  const r3 = c.support + c.amend + c.oppose > 0 ? ` · R3 ${c.support}S/${c.amend}A/${c.oppose}O` : "";
+  return `${r2}${r3}`;
+};
 
 // --- Classic Council Text ---
 
 export const text = (result: Result): string => {
-  const { title, answer, unsure, winner, standings, confrontation, disputed, names, rounds, rigor } = result;
+  const { title, answer, unsure, winner, standings, confrontation, disputed, names, rounds, rigor, tied } = result;
   const section = (heading: string, lines: string[]) => (lines.length === 0 ? [] : [`# ${heading}`, lines.join("\n")]);
+  const lead =
+    tied || (standings.length === 2 && result.close)
+      ? `No clear winner. ${verdict(result)} ${agreement(result)}`
+      : `Best answer: ${names[winner]}. ${verdict(result)} ${agreement(result)}`;
   return `${[
     `# ${title}`,
-    `Best answer: ${names[winner]}. ${verdict(result)} ${agreement(result)}`,
+    lead,
     ...warnings(result),
     "# The answer",
     answer,
@@ -97,7 +127,7 @@ export const blackboardText = (result: TribunalResult): string => {
     `- Mode: Adversarial Tribunal${result.preset ? ` (${result.preset})` : ""}`,
     `- Context ID: \`${result.contextId}\``,
     `- Arbiter: ${result.arbiter.name}`,
-    `- Claims: ${result.metrics.totalIssues} total (${result.metrics.adoptedIssues} adopted/modified, ${result.metrics.escalatedIssues} escalated, ${result.metrics.rejectedOrConcededIssues} rejected/conceded)`,
+    `- Claims: ${result.metrics.totalIssues} total (${result.metrics.adoptedIssues} adopted/modified, ${result.metrics.escalatedIssues} escalated in ${result.metrics.escalationCards} card(s), ${result.metrics.rejectedIssues} rejected, ${result.metrics.concededIssues} conceded)`,
     "",
     "## Panel Lineup",
     ...Object.entries(result.aliases).map(
@@ -109,21 +139,37 @@ export const blackboardText = (result: TribunalResult): string => {
       "",
       `### ${iss.issueId} [${iss.severity}] — ${iss.title}`,
       `- Raised by: ${iss.authorAlias} (${result.names[iss.authorSeat] ?? iss.authorSeat}) | Round ${iss.originRound} | Status: ${iss.status}`,
-      `- Anchor: ${iss.anchor}${iss.quote ? ` | Quote verified: ${iss.quoteVerified ? "yes" : "no"}` : ""}`,
-      `- Confidence: ${iss.initialConfidence}% -> ${iss.currentConfidence}% | Support: ${Math.round(iss.supportScore * 100)}% | Disagreement entropy: ${Math.round(iss.disagreementScore * 100)}%`,
+      `- Anchor: ${iss.anchor}${iss.quote ? ` | ${quoteMatchLabel(iss.quote, iss.quoteMatch)}` : ""}`,
+      ...(iss.triggeredBy?.length ? [`- Triggered by: ${iss.triggeredBy.join(", ")}`] : []),
+      `- Peers: ${peerSummaryText(iss)} | Author confidence: ${iss.initialConfidence}% -> ${iss.currentConfidence}% | Support: ${Math.round(iss.supportScore * 100)}% | Disagreement split: ${Math.round(iss.disagreementScore * 100)}%`,
       `- Claim: ${iss.claim}`,
-      `- Remedy: ${iss.currentRemedy}`,
+      ...(iss.remedyEditedInR3
+        ? [
+            `- Initial remedy (reviewed in R2): ${iss.initialRemedy}`,
+            `- R3 revised remedy (unreviewed by peers): ${iss.currentRemedy}`,
+          ]
+        : [`- Remedy: ${iss.currentRemedy}`]),
       ...(iss.crossExaminations.length === 0
         ? []
         : [
             "- Cross-examinations:",
             ...iss.crossExaminations.map(
-              (c) => `  - ${c.reviewerAlias} (${result.names[c.reviewerSeat] ?? c.reviewerSeat}) [${c.stance.toUpperCase()}]: ${c.rationale}`,
+              (c) =>
+                `  - ${c.reviewerAlias} (${result.names[c.reviewerSeat] ?? c.reviewerSeat}) [${c.stance.toUpperCase()}]: ${c.rationale}${c.counterRemedy.trim() ? ` (Counter-remedy: ${c.counterRemedy})` : ""}`,
             ),
           ]),
       ...(iss.rebuttal
         ? [`- Rebuttal [${iss.rebuttal.positionDelta.toUpperCase()}]: ${iss.rebuttal.rebuttalArgument}`]
         : []),
+      ...(iss.boardVotes.length === 0
+        ? []
+        : [
+            "- R3 Votes:",
+            ...iss.boardVotes.map(
+              (v) =>
+                `  - ${v.voterAlias} (${result.names[v.voterSeat] ?? v.voterSeat}) [${v.vote.toUpperCase()}]: ${v.rationale}${v.preferredRemedy.trim() ? ` (Preferred remedy: ${v.preferredRemedy})` : ""}`,
+            ),
+          ]),
       ...(iss.adjudication
         ? [`- Arbiter Ruling [${iss.adjudication.ruling.toUpperCase()}]: ${iss.adjudication.finalAction} — ${iss.adjudication.rationale}`]
         : []),
@@ -148,7 +194,7 @@ export const tribunalText = (result: TribunalResult): string => {
       "Human Decisions Needed",
       result.humanEscalations.map(
         (e) =>
-          `- **${e.issueId} — ${e.question}**\n  - Option A: ${e.optionA}\n  - Option B: ${e.optionB}\n  - Recommendation: ${e.arbiterRecommendation}`,
+          `- **${e.issueIds.join(", ")} — ${e.question}**\n  - Option A: ${e.optionA}\n  - Option B: ${e.optionB}\n  - Recommendation: ${e.arbiterRecommendation}`,
       ),
     ),
     ...section(
@@ -189,13 +235,13 @@ const markdown = new Marked({
 const rendered = (words: string): string =>
   (markdown.parse(words, { async: false }) as string).replace(/<table>/g, '<div class="wide"><table>').replace(/<\/table>/g, "</table></div>");
 
-const scoreboard = ({ standings, names, winner, roles }: Result): string => `<div class="board">
+const scoreboard = ({ standings, names, winner, roles, tied }: Result): string => `<div class="board">
 ${standings
   .map(({ seat, first, final, pickedBy, wrongFor }) => {
     const [was, now] = [points(first), points(final)];
     const by = (said: string, ids: string[]) => (ids.length === 0 ? "" : `<small>${said} by ${escape(listed(ids.map((id) => short(names[id]))))}</small>`);
     const roleLine = roles?.[seat] ? `<small>${escape(roles[seat].title)}</small>` : "";
-    return `<div class="row${seat === winner ? " won" : ""}"><span class="who">${escape(names[seat])}${roleLine}${by("picked", pickedBy)}${by("found wrong", wrongFor)}</span><div class="track"><i class="move" style="left:${Math.min(was, now)}%;width:${Math.abs(was - now)}%"></i><i class="was" style="left:${was}%"></i><i class="now" style="left:${now}%"></i></div><span class="score">${now}<small>was ${was}</small></span></div>`;
+    return `<div class="row${!tied && seat === winner ? " won" : ""}"><span class="who">${escape(names[seat])}${roleLine}${by("picked", pickedBy)}${by("found wrong", wrongFor)}</span><div class="track"><i class="move" style="left:${Math.min(was, now)}%;width:${Math.abs(was - now)}%"></i><i class="was" style="left:${was}%"></i><i class="now" style="left:${now}%"></i></div><span class="score">${now}<small>was ${was}</small></span></div>`;
   })
   .join("\n")}
 <div class="row scale"><span></span><div class="ends"><span>0</span><span>100</span></div><span></span></div>
@@ -342,7 +388,8 @@ footer p + p { margin-top: 6px; }
 `;
 
 export const page = (result: Result): string => {
-  const { title, answer, unsure, winner, disputed, others, names, rounds, contextId, rigor } = result;
+  const { title, answer, unsure, winner, disputed, others, names, rounds, contextId, rigor, standings, close, tied } = result;
+  const heading = tied || (standings.length === 2 && close) ? "No clear winner" : `Best answer: ${names[winner]}`;
   return `<!doctype html>
 <html>
 <head>
@@ -353,7 +400,7 @@ export const page = (result: Result): string => {
 </head>
 <body>
 <h1>${escape(title)}</h1>
-${p(`Best answer: ${names[winner]}`, "won-by")}
+${p(heading, "won-by")}
 ${p(`${verdict(result)} ${agreement(result)}`, "dim")}
 ${warnings(result).map((line) => p(line, "warning")).join("")}
 ${scoreboard(result)}
@@ -382,7 +429,7 @@ ${confrontations(result)}
 <h2>The other answers</h2>
 ${others.map(({ seat, answer: words }) => `<details><summary><span>${escape(names[seat])}</span></summary><div class="inside">${rendered(words)}</div></details>`).join("\n")}
 <footer>
-${p(HOW)}
+${p(councilHow(standings.length))}
 ${p(`All of them worked from the same files (context ${contextId}).`)}
 </footer>
 </body>
@@ -443,8 +490,8 @@ ${replaced.map((r) => p(`Failover: ${names[r.replacementSeat] ?? r.replacementSe
 <div class="kpis">
   <div class="kpi"><small>Panelists + Arbiter</small><div class="kpi-val">${Object.keys(result.aliases).length} + 1</div><small>${escape(result.preset ?? "custom")} panel</small></div>
   <div class="kpi"><small>Total Claims</small><div class="kpi-val">${metrics.totalIssues}</div><small>Mean confidence ${metrics.meanConfidence}%</small></div>
-  <div class="kpi"><small>Adopted / Modified</small><div class="kpi-val">${metrics.adoptedIssues}</div><small>${metrics.rejectedOrConcededIssues} rejected or conceded</small></div>
-  <div class="kpi"><small>Human Escalations</small><div class="kpi-val">${metrics.escalatedIssues}</div><small>Disagreement ${Math.round(metrics.disagreementRate * 100)}%</small></div>
+  <div class="kpi"><small>Adopted / Modified</small><div class="kpi-val">${metrics.adoptedIssues}</div><small>${metrics.rejectedIssues} rejected · ${metrics.concededIssues} conceded</small></div>
+  <div class="kpi"><small>Human Escalations</small><div class="kpi-val">${metrics.escalatedIssues}</div><small>${metrics.escalationCards} decision card(s)</small></div>
 </div>
 
 ${
@@ -453,7 +500,7 @@ ${
     : `<h2>Human Decisions Needed</h2>${humanEscalations
         .map(
           (e) => `<div class="card esc-card">
-            <p><span class="pill pill-warn">${escape(e.issueId)}</span> <b>${escape(e.question)}</b></p>
+            <p>${e.issueIds.map((id) => `<span class="pill pill-warn">${escape(id)}</span>`).join(" ")} <b>${escape(e.question)}</b></p>
             <div class="opt-grid">
               <div class="opt"><b>Option A</b><p>${escape(e.optionA)}</p></div>
               <div class="opt"><b>Option B</b><p>${escape(e.optionB)}</p></div>
@@ -467,7 +514,10 @@ ${
 <h2>Final Synthesized Deliverable</h2>
 <div class="answer">${rendered(answer)}</div>
 
-<h2>Anti-Sycophancy &amp; Epistemic Rigor Rubric (1–5)</h2>
+${
+  rubricScores.length === 0
+    ? ""
+    : `<h2>Anti-Sycophancy &amp; Epistemic Rigor Rubric (1–5)</h2>
 <div class="card">
 ${rubricScores
   .map((r) => {
@@ -479,7 +529,8 @@ ${rubricScores
     </div>`;
   })
   .join("")}
-</div>
+</div>`
+}
 
 ${
   rigor.alerts.length === 0
@@ -503,16 +554,17 @@ ${
 <h2>Shared Blackboard Claim &amp; Adjudication Ledger</h2>
 <div class="wide">
 <table>
-<thead><tr><th>ID</th><th>Severity</th><th>Claim &amp; Anchor</th><th>Support / Entropy</th><th>Ruling</th><th>Adopted Action</th></tr></thead>
+<thead><tr><th>ID</th><th>Severity</th><th>Claim &amp; Anchor</th><th>Peers / Split</th><th>Ruling</th><th>Adopted Action</th></tr></thead>
 <tbody>
 ${issues
   .map((iss) => {
     const ruling = iss.adjudication?.ruling ?? iss.status;
+    const matchInfo = quoteMatchLabel(iss.quote, iss.quoteMatch);
     return `<tr>
       <td><code>${escape(iss.issueId)}</code></td>
       <td>${sevPill(iss.severity)}</td>
-      <td><b>${escape(iss.title)}</b><small>${escape(iss.anchor)} · ${escape(names[iss.authorSeat] ?? iss.authorAlias)}${iss.quote && !iss.quoteVerified ? " (quote unverified)" : ""}</small></td>
-      <td>${Math.round(iss.supportScore * 100)}% / ${Math.round(iss.disagreementScore * 100)}%</td>
+      <td><b>${escape(iss.title)}</b><small>${escape(iss.anchor)} · ${escape(names[iss.authorSeat] ?? iss.authorAlias)}${matchInfo ? ` · ${escape(matchInfo)}` : ""}${iss.triggeredBy?.length ? ` · Triggered by ${escape(iss.triggeredBy.join(", "))}` : ""}</small></td>
+      <td>${escape(peerSummaryText(iss))}<small>Split ${Math.round(iss.disagreementScore * 100)}%</small></td>
       <td>${rulingPill(ruling)}</td>
       <td>${escape(iss.adjudication?.finalAction ?? iss.currentRemedy)}</td>
     </tr>`;
@@ -528,14 +580,22 @@ ${issues
     (iss) => `<details><summary><span><code>${escape(iss.issueId)}</code> ${escape(iss.title)}<small>${escape(names[iss.authorSeat] ?? iss.authorAlias)} · ${escape(iss.anchor)}</small></span></summary><div class="inside">
       <p><b>Claim:</b> ${escape(iss.claim)}</p>
       <p><b>Evidence:</b> ${escape(iss.evidence)}</p>
-      <p><b>Initial remedy:</b> ${escape(iss.initialRemedy)}</p>
+      ${iss.triggeredBy?.length ? `<p><b>Triggered by:</b> ${escape(iss.triggeredBy.join(", "))}</p>` : ""}
+      <p><b>Initial remedy (reviewed in R2):</b> ${escape(iss.initialRemedy)}</p>
+      ${iss.remedyEditedInR3 ? `<p><b>R3 revised remedy (unreviewed by peers):</b> ${escape(iss.currentRemedy)}</p>` : ""}
       ${iss.crossExaminations
         .map(
           (c) =>
-            `<div class="exchange"><p><b>${escape(names[c.reviewerSeat] ?? c.reviewerAlias)} [${escape(c.stance.toUpperCase())}]</b> ${escape(c.rationale)}</p><p class="reply dim">${escape(c.counterEvidence)}${c.counterRemedy ? ` · Counter-remedy: ${escape(c.counterRemedy)}` : ""}</p></div>`,
+            `<div class="exchange"><p><b>${escape(names[c.reviewerSeat] ?? c.reviewerAlias)} [${escape(c.stance.toUpperCase())}]</b> ${escape(c.rationale)}</p><p class="reply dim">${escape(c.counterEvidence)}${c.counterRemedy.trim() ? ` · Counter-remedy: ${escape(c.counterRemedy)}` : ""}</p></div>`,
         )
         .join("")}
       ${iss.rebuttal ? `<div class="exchange"><p><b>Rebuttal [${escape(iss.rebuttal.positionDelta.toUpperCase())}]</b> ${escape(iss.rebuttal.rebuttalArgument)}</p><p class="reply dim">${escape(iss.rebuttal.decisiveEvidence)}</p></div>` : ""}
+      ${iss.boardVotes
+        .map(
+          (v) =>
+            `<div class="exchange"><p><b>Vote — ${escape(names[v.voterSeat] ?? v.voterAlias)} [${escape(v.vote.toUpperCase())}]</b> ${escape(v.rationale)}</p>${v.preferredRemedy.trim() ? `<p class="reply dim">Preferred remedy: ${escape(v.preferredRemedy)}</p>` : ""}</div>`,
+        )
+        .join("")}
       ${iss.adjudication ? `<div class="exchange"><p><b>Arbiter Ruling [${escape(iss.adjudication.ruling.toUpperCase())}]</b> ${escape(iss.adjudication.finalAction)}</p><p class="reply dim">${escape(iss.adjudication.rationale)}</p></div>` : ""}
     </div></details>`,
   )

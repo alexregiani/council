@@ -7,12 +7,28 @@ const mean = (values: number[]): number => values.reduce((sum, value) => sum + v
 export const total = (scores: Record<string, number>, [right, ...rest]: Criterion[]): number =>
   (scores[right.id] + mean(rest.map(({ id }) => scores[id]))) * 5;
 
+/** Enforce no self-scoring and no duplicate (rater, author) edges before computing fair scores. */
+const assertValidEdges = (given: Pick<Given, "rater" | "author">[]): void => {
+  const seen = new Set<string>();
+  for (const edge of given) {
+    if (edge.rater === edge.author) {
+      throw new Error(`Invalid self-rating edge detected for seat "${edge.rater}".`);
+    }
+    const key = `${edge.rater}->${edge.author}`;
+    if (seen.has(key)) {
+      throw new Error(`Duplicate rating edge detected for "${key}".`);
+    }
+    seen.add(key);
+  }
+};
+
 /**
  * Each answer's score, with strict and lenient raters evened out. Nobody rates their own answer, so
  * plain averages would favour the strictest rater: its strictness hits only the others. This finds
  * the scores and the strictness that together fit the ratings best.
  */
 export const fair = (given: Pick<Given, "rater" | "author" | "total">[]): Record<string, number> => {
+  assertValidEdges(given);
   const authors = [...new Set(given.map(({ author }) => author))];
   const raters = [...new Set(given.map(({ rater }) => rater))];
   let leniency = Object.fromEntries(raters.map((rater) => [rater, 0]));

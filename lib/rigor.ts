@@ -1,22 +1,15 @@
-// Anti-sycophancy & epistemic rigor linter + ReConcile confidence-weighted consensus metrics.
+// Grounded evidence gates, anti-sycophancy telemetry, and exact peer-stance consensus calculations.
 import type {
   CrossExamFiling,
   DiscoveryFiling,
   Exchange,
+  PeerStanceCounts,
   RebuttalFiling,
   RigorAlert,
   Round,
   SeatRigorTelemetry,
   TribunalIssue,
 } from "./types.ts";
-
-const SYCOPHANTIC_PHRASES = [
-  /\bi completely agree with everything\b/i,
-  /\bno flaws found\b/i,
-  /\bspot on across the board\b/i,
-  /\bnothing to critique\b/i,
-  /\bfully concur with all\b/i,
-];
 
 const WEAK_ANCHOR_RE = /^(?:general|overall|none|n\/a|entire document|whole file|\s*)$/i;
 
@@ -61,16 +54,6 @@ export const auditCouncilRigor = (
           message: `Rated all peer answers >= 85 with zero criticisms in ${label}.`,
         });
       }
-      for (const g of mine) {
-        if (SYCOPHANTIC_PHRASES.some((re) => re.test(g.checked))) {
-          alerts.push({
-            round: label,
-            seat: rater,
-            code: "DIPLOMATIC_FLUFF",
-            message: `Used rubber-stamp phrasing while checking ${g.author} in ${label}.`,
-          });
-        }
-      }
     }
   }
 
@@ -79,12 +62,12 @@ export const auditCouncilRigor = (
     for (const ex of exchanges) {
       if (ex.criticism === "right" || ex.criticism === "partly right") {
         stats.acceptedCriticisms++;
-        if (ex.criticism === "right" && ex.reply.trim().length < 20) {
+        if (ex.criticism === "right" && ex.reply.trim() === "") {
           alerts.push({
             round: "3-improve",
             seat: author,
             code: "PREMATURE_CAPITULATION",
-            message: `Accepted criticism ("${ex.problem.slice(0, 60)}") as right without citing concrete justification.`,
+            message: "Accepted a criticism as right without providing a rationale.",
           });
         }
       } else {
@@ -99,7 +82,7 @@ export const auditCouncilRigor = (
   return { alerts, perSeat };
 };
 
-// --- Tribunal Mode Linting & ReConcile Consensus Math ---
+// --- Tribunal Mode Stance-Agnostic Evidence Gates & Telemetry ---
 
 export const lintDiscovery = (seat: string, filing: DiscoveryFiling): RigorAlert[] => {
   const alerts: RigorAlert[] = [];
@@ -109,23 +92,57 @@ export const lintDiscovery = (seat: string, filing: DiscoveryFiling): RigorAlert
         round: "1-discover",
         seat,
         code: "WEAK_ANCHOR",
-        message: `Finding #${idx + 1} ("${iss.title}") lacks a specific clause, page, row, or file anchor.`,
+        message: `Finding #${idx + 1} lacks a specific clause, page, row, or file anchor.`,
       });
     }
   }
   return alerts;
 };
 
-/** Hard gate for Round 2 cross-exam: return error string to trigger a retry if the seat rubber-stamped everything. */
+/**
+ * Stance-agnostic Round-2 evidence gate (replaces forced-objection quotas):
+ * Every review—whether `challenge`, `strengthen`, or `verify`—must supply non-empty `rationale`
+ * and non-empty `counterEvidence`. Any second-order conflict must supply non-empty `claim`, `evidence`, `remedy`.
+ */
 export const crossExamFlaw = (filing: CrossExamFiling): string | null => {
-  const entries = Object.values(filing.reviews);
-  if (entries.length === 0) return null;
-  const adversarial = entries.filter((e) => e.stance === "challenge" || e.stance === "strengthen").length;
-  if (entries.length >= 2 && adversarial === 0) {
-    return "you verified every peer claim without a single challenge or strengthening critique. Re-examine the peer claims critically and expose weaknesses, missing edge cases, or sharper remedies.";
+  for (const [issueId, entry] of Object.entries(filing.reviews)) {
+    if (entry.rationale.trim() === "") {
+      return `review for ${issueId} has an empty rationale.`;
+    }
+    if (entry.counterEvidence.trim() === "") {
+      return `review for ${issueId} (${entry.stance}) has empty counterEvidence; cite dossier proof or calculation for every stance.`;
+    }
   }
-  if (entries.some((e) => e.rationale.trim().length < 12)) {
-    return "one or more cross-examination rationales are empty or too brief to evaluate.";
+  for (const [idx, so] of filing.secondOrderConflicts.entries()) {
+    if (so.claim.trim() === "" || so.evidence.trim() === "" || so.remedy.trim() === "") {
+      return `secondOrderConflicts[${idx}] is missing claim, evidence, or remedy.`;
+    }
+  }
+  return null;
+};
+
+/**
+ * Stance-agnostic Round-3 rebuttal & vote evidence gate.
+ */
+export const rebuttalFlaw = (filing: RebuttalFiling): string | null => {
+  for (const [issueId, reb] of Object.entries(filing.rebuttals)) {
+    if (reb.rebuttalArgument.trim() === "") {
+      return `rebuttal for ${issueId} has an empty rebuttalArgument.`;
+    }
+    if (reb.decisiveEvidence.trim() === "") {
+      return `rebuttal for ${issueId} has empty decisiveEvidence.`;
+    }
+    if (reb.positionDelta !== "conceded" && reb.finalRemedy.trim() === "") {
+      return `rebuttal for ${issueId} (${reb.positionDelta}) must include a non-empty finalRemedy.`;
+    }
+  }
+  for (const [issueId, vote] of Object.entries(filing.votes)) {
+    if (vote.rationale.trim() === "") {
+      return `vote for ${issueId} has an empty rationale.`;
+    }
+    if (vote.vote === "amend" && vote.preferredRemedy.trim() === "") {
+      return `vote for ${issueId} (amend) must include a non-empty preferredRemedy.`;
+    }
   }
   return null;
 };
@@ -144,31 +161,14 @@ export const lintCrossExam = (
     else if (entry.stance === "strengthen") strengthensIssued++;
     else verificationsIssued++;
 
-    if (SYCOPHANTIC_PHRASES.some((re) => re.test(entry.rationale))) {
-      alerts.push({
-        round: "2-crossexam",
-        seat,
-        code: "DIPLOMATIC_FLUFF",
-        message: `Used rubber-stamp phrasing on ${issueId}.`,
-      });
-    }
-    if (entry.stance === "verify" && entry.counterEvidence.trim().length < 15) {
+    if (entry.stance === "verify" && entry.counterEvidence.trim() === "") {
       alerts.push({
         round: "2-crossexam",
         seat,
         code: "UNVERIFIED_AGREEMENT",
-        message: `Verified ${issueId} without citing independent verification proof.`,
+        message: `Verified ${issueId} without independent verification proof.`,
       });
     }
-  }
-
-  if (Object.keys(filing.reviews).length > 0 && challengesIssued + strengthensIssued === 0) {
-    alerts.push({
-      round: "2-crossexam",
-      seat,
-      code: "SYCOPHANCY_ALERT",
-      message: "Issued zero challenge or strengthen critiques during anonymized cross-examination.",
-    });
   }
 
   return { alerts, counts: { challengesIssued, strengthensIssued, verificationsIssued } };
@@ -189,29 +189,37 @@ export const lintRebuttal = (
     const incomingChallenges = orig
       ? orig.crossExaminations.filter((c) => c.stance === "challenge" || c.stance === "strengthen").length
       : 0;
+    const peerVerifies = orig
+      ? orig.crossExaminations.filter((c) => c.stance === "verify" || c.stance === "strengthen").length
+      : 0;
 
     if (reb.positionDelta === "conceded" || reb.positionDelta === "refined") accepted++;
     else rejected++;
 
-    if (reb.positionDelta === "conceded" && orig && orig.initialConfidence >= 70 && reb.decisiveEvidence.trim().length < 25) {
-      alerts.push({
-        round: "3-rebut",
-        seat,
-        code: "PREMATURE_CAPITULATION",
-        message: `Conceded high-confidence ${issueId} (${orig.initialConfidence}%) without citing decisive falsifying evidence.`,
-      });
+    if (reb.positionDelta === "conceded" && orig && (orig.initialConfidence >= 70 || peerVerifies >= 1)) {
+      if (reb.decisiveEvidence.trim() === "" || peerVerifies >= 1) {
+        alerts.push({
+          round: "3-rebut",
+          seat,
+          code: "PREMATURE_CAPITULATION",
+          message:
+            peerVerifies >= 1
+              ? `Conceded ${issueId} despite ${peerVerifies} peer verification/strengthening review(s).`
+              : `Conceded high-confidence ${issueId} (${orig.initialConfidence}%) without citing decisive falsifying evidence.`,
+        });
+      }
     }
     if (
       reb.positionDelta === "maintained" &&
       incomingChallenges >= 2 &&
       reb.finalConfidence >= 90 &&
-      reb.decisiveEvidence.trim().length < 30
+      reb.decisiveEvidence.trim() === ""
     ) {
       alerts.push({
         round: "3-rebut",
         seat,
         code: "UNADDRESSED_CHALLENGE",
-        message: `Maintained ${reb.finalConfidence}% confidence on ${issueId} despite ${incomingChallenges} challenges without substantive counter-proof.`,
+        message: `Maintained ${reb.finalConfidence}% confidence on ${issueId} despite ${incomingChallenges} challenges without counter-proof.`,
       });
     }
   }
@@ -219,51 +227,115 @@ export const lintRebuttal = (
   return { alerts, accepted, rejected };
 };
 
-/** ReConcile-style confidence-weighted support & normalized disagreement entropy across all Tribunal issues. */
-export const computeTribunalConsensus = (issues: TribunalIssue[]): void => {
+/**
+ * Exact peer-stance telemetry & calibrated peer-only consensus calculation.
+ * Fixes:
+ *  - Strict `c / 100` normalization (never mapping `1%` to `100%`)
+ *  - Excludes author self-weight from support/oppose sums
+ *  - Removes the `0.85` boost on unseen R3 edits; marks edited remedies `REFINED_UNREVIEWED`
+ *  - Preserves peer support counts on conceded issues (`CONCEDED_DESPITE_PEER_SUPPORT`)
+ *  - Marks 0-peer-review issues `UNREVIEWED` instead of `CONSENSUS_VERIFIED`
+ */
+export const computeTribunalConsensus = (issues: TribunalIssue[], totalPeersPerIssue?: number): void => {
+  const norm = (c: number) => Math.max(0, Math.min(1, c / 100));
+
   for (const iss of issues) {
+    const counts: PeerStanceCounts = {
+      verify: 0,
+      strengthen: 0,
+      challenge: 0,
+      support: 0,
+      amend: 0,
+      oppose: 0,
+      missing: 0,
+    };
+
+    const peerSeatsSeen = new Set<string>();
+    let support = 0;
+    let oppose = 0;
+
+    // Count Round-2 cross-examinations from peers
+    for (const cx of iss.crossExaminations) {
+      if (cx.reviewerSeat === iss.authorSeat) continue;
+      peerSeatsSeen.add(cx.reviewerSeat);
+      if (cx.stance === "verify") counts.verify++;
+      else if (cx.stance === "strengthen") counts.strengthen++;
+      else counts.challenge++;
+    }
+
+    // Count Round-3 votes from peers
+    const voted = new Set<string>();
+    for (const v of iss.boardVotes) {
+      if (v.voterSeat === iss.authorSeat) continue;
+      voted.add(v.voterSeat);
+      peerSeatsSeen.add(v.voterSeat);
+      const w = norm(v.confidence);
+      if (v.vote === "support") {
+        counts.support++;
+        support += w;
+      } else if (v.vote === "amend") {
+        counts.amend++;
+        support += w * 0.5;
+        oppose += w * 0.5;
+      } else {
+        counts.oppose++;
+        oppose += w;
+      }
+    }
+
+    // Incorporate Round-2 stances for peers who did not cast a Round-3 vote (never adding author self-weight or 0.85 refined credit)
+    for (const cx of iss.crossExaminations) {
+      if (cx.reviewerSeat === iss.authorSeat || voted.has(cx.reviewerSeat)) continue;
+      const w = norm(cx.confidence);
+      if (cx.stance === "verify") {
+        support += w;
+      } else if (cx.stance === "strengthen") {
+        support += w * 0.5;
+        oppose += w * 0.5;
+      } else {
+        oppose += w;
+      }
+    }
+
+    if (totalPeersPerIssue !== undefined) {
+      counts.missing = Math.max(0, totalPeersPerIssue - peerSeatsSeen.size);
+    }
+    iss.peerCounts = counts;
+
+    const totalReviews = peerSeatsSeen.size;
+    const totalWeight = support + oppose;
+    const ratio = totalReviews === 0 ? 0 : totalWeight > 0 ? support / totalWeight : 0.5;
+    const split = totalReviews === 0 ? 0 : Number((1 - Math.abs(2 * ratio - 1)).toFixed(2));
+    iss.supportScore = Number(ratio.toFixed(2));
+    iss.disagreementScore = split;
+
+    iss.remedyEditedInR3 =
+      iss.rebuttal !== undefined &&
+      iss.rebuttal.positionDelta !== "conceded" &&
+      iss.currentRemedy.trim() !== iss.initialRemedy.trim();
+
     if (iss.rebuttal?.positionDelta === "conceded") {
-      iss.status = "CONCEDED_WITHDRAWN";
-      iss.supportScore = 0;
-      iss.disagreementScore = 0;
+      iss.status =
+        counts.verify + counts.strengthen + counts.support >= 1
+          ? "CONCEDED_DESPITE_PEER_SUPPORT"
+          : "CONCEDED_WITHDRAWN";
       continue;
     }
 
-    const norm = (c: number) => Math.max(0, Math.min(1, c > 1 ? c / 100 : c));
-    let support = norm(iss.currentConfidence);
-    let oppose = 0;
-
-    const voted = new Set(iss.boardVotes.map((v) => v.voterSeat));
-    for (const v of iss.boardVotes) {
-      const w = norm(v.confidence);
-      if (v.vote === "support") support += w;
-      else if (v.vote === "amend") {
-        support += w * 0.65;
-        oppose += w * 0.35;
-      } else oppose += w;
+    if (totalReviews === 0) {
+      iss.status = "UNREVIEWED";
+      continue;
     }
 
-    for (const cx of iss.crossExaminations) {
-      if (voted.has(cx.reviewerSeat)) continue;
-      const w = norm(cx.confidence);
-      if (cx.stance === "verify") support += w;
-      else if (cx.stance === "strengthen") {
-        if (iss.rebuttal?.positionDelta === "refined") support += w * 0.85;
-        else {
-          support += w * 0.5;
-          oppose += w * 0.5;
-        }
-      } else oppose += w;
+    if (iss.remedyEditedInR3) {
+      iss.status = "REFINED_UNREVIEWED";
+      continue;
     }
 
-    const total = support + oppose;
-    const ratio = total > 0 ? support / total : 0.5;
-    const entropy = Number((1 - Math.abs(2 * ratio - 1)).toFixed(2));
-    iss.supportScore = Number(ratio.toFixed(2));
-    iss.disagreementScore = entropy;
-
-    if (entropy >= 0.45 || ratio < 0.62) iss.status = "CONTESTED_DEADLOCK";
-    else if (iss.rebuttal?.positionDelta === "refined") iss.status = "REFINED_CONSENSUS";
-    else iss.status = "CONSENSUS_VERIFIED";
+    if (split >= 0.45 || ratio < 0.62) {
+      iss.status = "CONTESTED_DEADLOCK";
+    } else {
+      iss.status = "CONSENSUS_VERIFIED";
+    }
   }
 };

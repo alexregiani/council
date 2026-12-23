@@ -48,15 +48,24 @@ export const answers = (shown: Shown[]): string =>
     ])
     .join("\n\n")}\n`;
 
-/** What an author gets back: the criticism of its answer, then the other answers. */
-export const review = (problems: Problem[], own: string, others: { letter: string; answer: string; liked: string[]; flaws: Problem[] }[]): string =>
+/**
+ * What an author gets back: the criticism of its answer, then the other answers.
+ * When `peerPaperPath` is provided (ISS-08 Option B), points to the seat's own `2-rate` paper on disk
+ * instead of duplicating ~6k tokens of peer answer text inline.
+ */
+export const review = (
+  problems: Problem[],
+  own: string,
+  others: { letter: string; answer: string; liked: string[]; flaws: Problem[] }[],
+  omitInlinePeerBodies = false,
+): string =>
   `${[
     "# Criticism of your answer",
     ...(problems.length === 0 ? ["None."] : problems.map((each, at) => `## P${at + 1}\n\n${criticism(each, own)}`)),
     "# The other answers",
     ...others.flatMap(({ letter, answer, liked, flaws }) => [
       `## ${letter}`,
-      fenced(letter, answer),
+      ...(omitInlinePeerBodies ? [] : [fenced(letter, answer)]),
       ...bullets(`What readers found best in ${letter}:`, liked),
       ...bullets(
         `Serious problems another reader found in ${letter}:`,

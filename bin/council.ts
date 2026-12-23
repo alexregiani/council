@@ -2,21 +2,22 @@
 // (best answer wins) or Adversarial Blackboard Tribunal mode (orthogonal roles + decoupled arbiter).
 //
 //   node bin/council.ts start <case> [--mode council|tribunal] [--preset lawyers|accountants|implementation|strategy|self-improve|custom]
-//                                    [--perspective "..."] [--role "Title::Lens::Mandate"] [--web] [--failover]
-//   node bin/council.ts self-improve [--focus "..."] [--no-web] [--failover] [--dry-run]
+//                                    [--perspective "..."] [--role "Title::Lens::Mandate"] [--web] [--failover] [--quick] [--no-rubric]
+//   node bin/council.ts self-improve [--focus "..."] [--no-web] [--failover] [--dry-run] [--no-rubric]
 //   node bin/council.ts resume <case>
 //   node bin/council.ts presets
 //   node bin/council.ts install-global
-import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { deliver, failed } from "../lib/briefs.ts";
 import { hold } from "../lib/council.ts";
-import { buildDossier, fingerprint, readCase } from "../lib/intake.ts";
+import { buildDossier, readCase } from "../lib/intake.ts";
 import { parseRoleSpec, PRESETS, resolveRoles } from "../lib/presets.ts";
 import { blackboardText, page, text, tribunalPage, tribunalText } from "../lib/report.ts";
-import { ask, checkT3, type Schema, type Submission } from "../lib/t3.ts";
+import { createCliTools, loadOrCreateState, validateRoster, writeAtomic } from "../lib/runner.ts";
+import { checkT3 } from "../lib/t3.ts";
 import { holdTribunal } from "../lib/tribunal.ts";
 import type { Mode, Run, Seat } from "../lib/types.ts";
 
@@ -43,12 +44,26 @@ const installGlobal = (): void => {
   const srcSkill = join(root, ".agents", "skills", "council", "SKILL.md");
   const raw = readFileSync(srcSkill, "utf8");
   const patched = raw.replaceAll("node bin/council.ts", `node "${join(root, "bin", "council.ts")}"`);
-  const targets = [join(home, ".agents", "skills", "council"), join(home, ".claude", "skills", "council")];
+
+  const targets = [
+    join(home, ".agents", "skills", "council"),
+    join(home, ".claude", "skills", "council"),
+    ...(existsSync(join(home, ".claude_personal")) ? [join(home, ".claude_personal", "skills", "council")] : []),
+  ];
   for (const dir of targets) {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "SKILL.md"), patched);
   }
-  console.log(JSON.stringify({ installedGlobalSkills: targets, projectRoot: root }, null, 2));
+
+  let cliBin: string | null = null;
+  const localBin = join(home, ".local", "bin");
+  if (existsSync(localBin)) {
+    cliBin = join(localBin, "council");
+    writeFileSync(cliBin, `#!/usr/bin/env sh\nexec node "${join(root, "bin", "council.ts")}" "$@"\n`);
+    chmodSync(cliBin, 0o755);
+  }
+
+  console.log(JSON.stringify({ installedGlobalSkills: targets, cliBin, projectRoot: root }, null, 2));
 };
 
 type StartOpts = {
@@ -58,6 +73,9 @@ type StartOpts = {
   perspective?: string;
   roles: string[];
   failover: boolean;
+  quick: boolean;
+  noRubric: boolean;
+  verifyStaged?: string[];
 };
 
 const start = async (name: string, opts: StartOpts): Promise<void> => {
@@ -68,7 +86,7 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   const { title, criteria } = parsed;
   const config = JSON.parse(readFileSync(join(root, "seats.json"), "utf8")) as SeatsConfig;
   const { seats, arbiter, fallbacks } = config;
-  if (seats.length < 2 || seats.length > 5) throw new Error("seats.json needs two to five AIs.");
+  const rosterCheck = validateRoster(config);
   await checkT3(root);
 
   const rawMode = (opts.mode ?? parsed.mode ?? "council").toLowerCase();
@@ -80,13 +98,30 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   const perspective = opts.perspective ?? parsed.perspective;
   const cliRoles = opts.roles.map((raw, i) => parseRoleSpec(raw, i));
   const customRoles = cliRoles.length > 0 ? cliRoles : parsed.customRoles;
-  const roles = resolveRoles(seats, { preset, customRoles, force: mode === "tribunal" });
 
   const now = new Date();
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
   const stamp = `${local.slice(0, 10)}-${local.slice(11, 19).replaceAll(":", "")}`;
   const dir = join(caseDir, "runs", stamp);
   const { contextId, warnings } = await buildDossier(caseDir, join(dir, "dossier"));
+
+  if (opts.verifyStaged && opts.verifyStaged.length > 0) {
+    const indexMd = readFileSync(join(dir, "dossier", "INDEX.md"), "utf8");
+    const missing = opts.verifyStaged.filter((rel) => !indexMd.includes(`files/${rel}`));
+    if (missing.length > 0) {
+      throw new Error(`Self-improve dossier is missing staged source(s) in INDEX.md: ${missing.join(", ")}`);
+    }
+  }
+
+  // Create atomic controller state with private randomUUID seeds before assigning preset roles.
+  const state = loadOrCreateState(dir, seats);
+  const roles = resolveRoles(seats, {
+    preset,
+    customRoles,
+    force: mode === "tribunal",
+    roleSeed: state.roleSeed,
+  });
+
   const run: Run = {
     id: `${name}/${stamp}`,
     title,
@@ -102,8 +137,10 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
     ...(roles ? { roles } : {}),
     ...(mode === "tribunal" && arbiter ? { arbiter } : {}),
     ...(opts.failover && fallbacks ? { fallbacks, failover: true } : {}),
+    ...(opts.quick ? { quick: true } : {}),
+    ...(opts.noRubric ? { noRubric: true } : {}),
   };
-  writeFileSync(join(dir, "run.json"), JSON.stringify(run, null, 2));
+  writeAtomic(join(dir, "run.json"), JSON.stringify(run, null, 2));
   console.log(`"${title}" goes to ${seats.map((seat) => seat.name).join(", ")}.`);
   if (mode === "tribunal") {
     console.log(
@@ -112,7 +149,7 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   } else {
     console.log(`They score each other on: ${criteria.map((each) => each.name).join(", ")}.`);
   }
-  for (const warning of warnings) console.log(`Note: ${warning}`);
+  for (const warning of [...rosterCheck.warnings, ...warnings]) console.log(`Note: ${warning}`);
   console.log(`How far it is: ${join(dir, "log.txt")}`);
   await carryOut(run);
 };
@@ -129,58 +166,33 @@ const resume = async (name: string): Promise<void> => {
   if (existsSync(join(runs, last, "result.html"))) {
     throw new Error(`That council has finished. Its result is ${join(runs, last, "result.html")}.`);
   }
-  await carryOut(JSON.parse(readFileSync(join(runs, last, "run.json"), "utf8")) as Run);
+  const run = JSON.parse(readFileSync(join(runs, last, "run.json"), "utf8")) as Run;
+  validateRoster({ seats: run.seats, arbiter: run.arbiter, fallbacks: run.fallbacks });
+  await carryOut(run);
 };
 
 const carryOut = async (run: Run): Promise<void> => {
   const { dir, title } = run;
   const mode: Mode = run.mode ?? "council";
-  for (const folder of ["steps", "papers"]) mkdirSync(join(dir, folder), { recursive: true });
   const note = (line: string) => appendFileSync(join(dir, "log.txt"), `${new Date().toTimeString().slice(0, 8)} ${line}\n`);
-  /** Every step is kept, so a council that stopped never asks the same thing twice. */
-  const kept = (step: string) => join(dir, "steps", `${step}.json`);
-  const askOnce = async <A>(step: string, seat: Seat, brief: string, schema: Schema, thread?: string): Promise<Submission<A>> => {
-    if (existsSync(kept(step))) {
-      const was = JSON.parse(readFileSync(kept(step), "utf8")) as Submission<A> | { failed: string };
-      if ("failed" in was) throw new Error(was.failed);
-      return was;
-    }
-    note(`${step} starts`);
-    const began = Date.now();
-    try {
-      const submission = await ask<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread);
-      writeFileSync(kept(step), JSON.stringify(submission, null, 2));
-      note(`${step} done after ${Math.round((Date.now() - began) / 1000)} s`);
-      return submission;
-    } catch (error) {
-      note(`${step} failed: ${(error as Error).message}`);
-      throw error;
-    }
-  };
-  const drop = (step: string, reason: string) => writeFileSync(kept(step), JSON.stringify({ failed: reason }));
-  const paper = (name: string, words: string): string => {
-    if (fingerprint(join(dir, "dossier")) !== run.contextId) {
-      throw new Error("The shared files changed while the council was working, so the AIs no longer had the same ones.");
-    }
-    const file = join(dir, "papers", `${name}.md`);
-    writeFileSync(file, words);
-    return file;
-  };
+  const state = loadOrCreateState(dir, run.seats);
+  const tools = createCliTools({ root, run, state, note });
+
   try {
     if (mode === "tribunal") {
-      const result = await holdTribunal(run, { ask: askOnce, drop, paper });
-      writeFileSync(join(dir, "result.json"), JSON.stringify(result, null, 2));
-      writeFileSync(join(dir, "blackboard.md"), blackboardText(result));
-      writeFileSync(join(dir, "result.md"), tribunalText(result));
-      writeFileSync(join(dir, "answer.md"), `${result.answer.trim()}\n`);
-      writeFileSync(join(dir, "result.html"), tribunalPage(result));
+      const result = await holdTribunal(run, tools);
+      writeAtomic(join(dir, "result.json"), JSON.stringify(result, null, 2));
+      writeAtomic(join(dir, "blackboard.md"), blackboardText(result));
+      writeAtomic(join(dir, "result.md"), tribunalText(result));
+      writeAtomic(join(dir, "answer.md"), `${result.answer.trim()}\n`);
+      writeAtomic(join(dir, "result.html"), tribunalPage(result));
       console.log(`\n${deliver(title, dir, "tribunal")}`);
     } else {
-      const result = await hold(run, { ask: askOnce, drop, paper });
-      writeFileSync(join(dir, "result.json"), JSON.stringify(result, null, 2));
-      writeFileSync(join(dir, "result.md"), text(result));
-      writeFileSync(join(dir, "answer.md"), `${result.answer.trim()}\n`);
-      writeFileSync(join(dir, "result.html"), page(result));
+      const result = await hold(run, tools);
+      writeAtomic(join(dir, "result.json"), JSON.stringify(result, null, 2));
+      writeAtomic(join(dir, "result.md"), text(result));
+      writeAtomic(join(dir, "answer.md"), `${result.answer.trim()}\n`);
+      writeAtomic(join(dir, "result.html"), page(result));
       console.log(`\n${deliver(title, dir, "council")}`);
     }
   } catch (error) {
@@ -188,14 +200,16 @@ const carryOut = async (run: Run): Promise<void> => {
   }
 };
 
-const SELF_AUDIT_PATHS = [
-  "bin",
-  "lib",
-  "seats.json",
-  "package.json",
-  "AGENTS.md",
-  "README.md",
-  ".agents/skills/council/SKILL.md",
+const SELF_AUDIT_MAPPINGS: { src: string; dest: string }[] = [
+  { src: "bin", dest: "bin" },
+  { src: "lib", dest: "lib" },
+  { src: "test", dest: "test" },
+  { src: "seats.json", dest: "seats.json" },
+  { src: "package.json", dest: "package.json" },
+  { src: "AGENTS.md", dest: "AGENTS.md" },
+  { src: "README.md", dest: "README.md" },
+  // Map out of hidden `.agents/` so `buildDossier()` includes SKILL.md without dot-folder filtering
+  { src: ".agents/skills/council/SKILL.md", dest: "SKILL.md" },
 ];
 
 /**
@@ -207,11 +221,13 @@ const selfImprove = async ({
   web = true,
   failover = false,
   dryRun = false,
+  noRubric = false,
 }: {
   focus?: string;
   web?: boolean;
   failover?: boolean;
   dryRun?: boolean;
+  noRubric?: boolean;
 }): Promise<void> => {
   const caseName = "self-improve";
   const caseDir = join(root, "cases", caseName);
@@ -220,13 +236,13 @@ const selfImprove = async ({
   mkdirSync(sourcesDir, { recursive: true });
 
   const copied: string[] = [];
-  for (const rel of SELF_AUDIT_PATHS) {
-    const src = join(root, rel);
-    if (!existsSync(src)) continue;
-    const dest = join(sourcesDir, rel);
-    mkdirSync(dirname(dest), { recursive: true });
-    cpSync(src, dest, { recursive: true });
-    copied.push(rel);
+  for (const { src, dest } of SELF_AUDIT_MAPPINGS) {
+    const absSrc = join(root, src);
+    if (!existsSync(absSrc)) continue;
+    const absDest = join(sourcesDir, dest);
+    mkdirSync(dirname(absDest), { recursive: true });
+    cpSync(absSrc, absDest, { recursive: true });
+    copied.push(dest);
   }
 
   const focusSection = focus.trim()
@@ -246,7 +262,7 @@ Owner and lead engineer of this T3 Code multi-provider Council system who wants 
 
 ## Task
 
-Audit this frozen snapshot of Council's own codebase (\`bin/\`, \`lib/\`, \`seats.json\`, \`SKILL.md\`, \`README.md\`) and compare it against the latest multi-agent debate, consensus, and LLM orchestration research${web ? " (searching the web for cutting-edge techniques and failure-mode studies)" : ""}.
+Audit this frozen snapshot of Council's own codebase (\`bin/\`, \`lib/\`, \`test/\`, \`seats.json\`, \`SKILL.md\`, \`README.md\`) and compare it against the latest multi-agent debate, consensus, and LLM orchestration research${web ? " (searching the web for cutting-edge techniques and failure-mode studies)" : ""}.
 
 Identify:
 1. Real bugs, edge cases, anonymity/position-bias leaks, prompt-injection risks, or resume/failover flaws we missed.
@@ -285,9 +301,12 @@ ${focusSection}
   await start(caseName, {
     web,
     failover,
+    quick: false,
+    noRubric,
     mode: "tribunal",
     preset: "self-improve",
     roles: [],
+    verifyStaged: copied,
   });
 };
 
@@ -299,6 +318,8 @@ const main = async (): Promise<void> => {
       "no-web": { type: "boolean", default: false },
       failover: { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
+      quick: { type: "boolean", default: false },
+      "no-rubric": { type: "boolean", default: false },
       mode: { type: "string" },
       preset: { type: "string" },
       perspective: { type: "string" },
@@ -315,12 +336,15 @@ const main = async (): Promise<void> => {
       web: !values["no-web"],
       failover: values.failover,
       dryRun: values["dry-run"],
+      noRubric: values["no-rubric"],
     });
   }
   if (name !== undefined && command === "start") {
     return start(name, {
       web: values.web,
       failover: values.failover,
+      quick: values.quick,
+      noRubric: values["no-rubric"],
       mode: values.mode,
       preset: values.preset,
       perspective: values.perspective,
@@ -329,7 +353,7 @@ const main = async (): Promise<void> => {
   }
   if (name !== undefined && command === "resume") return resume(name);
   throw new Error(
-    "Usage: node bin/council.ts start <case> [--mode council|tribunal] [--preset lawyers|accountants|implementation|strategy|self-improve|custom] [--perspective \"...\"] [--role \"Title::Lens::Mandate\"] [--web] [--failover], or: self-improve [--focus \"...\"] [--no-web] [--failover], resume <case>, presets, install-global",
+    "Usage: node bin/council.ts start <case> [--mode council|tribunal] [--preset lawyers|accountants|implementation|strategy|self-improve|custom] [--perspective \"...\"] [--role \"Title::Lens::Mandate\"] [--web] [--failover] [--quick] [--no-rubric], or: self-improve [--focus \"...\"] [--no-web] [--failover], resume <case>, presets, install-global",
   );
 };
 

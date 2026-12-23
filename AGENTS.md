@@ -10,9 +10,11 @@ Multi-provider deliberation engine in T3 Code supporting two modes on one shared
 
 ## Changing the system
 
-- `seats.json`: primary seats (2–5), decoupled `arbiter`, and `fallbacks` (used with `--failover`).
-- `lib/council.ts`: classic competitive rounds. `lib/tribunal.ts`: 4-phase Adversarial Blackboard + Decoupled Arbiter rounds.
-- `lib/presets.ts`: orthogonal role presets (`lawyers`, `accountants`, `implementation`, `strategy`, `custom`).
-- `lib/rigor.ts`: anti-sycophancy linter and ReConcile confidence-weighted consensus math.
+- `seats.json`: primary seats (2–5), decoupled `arbiter`, and `fallbacks` (used with `--failover`). Every `id` across `seats`, `fallbacks`, and `arbiter` must be non-empty and unique.
+- `lib/runner.ts` & `lib/schema.ts`: shared validate-before-save checkpointing, atomic `steps/state.json`, slot-ordered multi-hop failover, and isolated Arbiter runner.
+- `lib/council.ts`: classic competitive rounds (with opt-in `--quick` early convergence and honest 2-seat tie handling).
+- `lib/tribunal.ts`: 4-phase Adversarial Blackboard + selective Phase 3 + Decoupled Arbiter rounds (`--no-rubric` optional).
+- `lib/presets.ts`: orthogonal role presets (`lawyers`, `accountants`, `implementation`, `strategy`, `self-improve`, `custom`).
+- `lib/rigor.ts`: grounded evidence gates and exact peer-stance telemetry.
 - `lib/briefs.ts`: prompts. `lib/rating.ts`: bias-corrected scoring. `lib/report.ts`: HTML/Markdown reports.
-- What AIs read between rounds must never reveal who wrote what, and no AI may score its own answer or issue. Run `npm test` after every change.
+- What AIs read between rounds must never reveal who wrote what (using private `steps/state.json` seeds and opaque paper filenames), and no AI may score its own answer or issue. Run `npm test` after every change.

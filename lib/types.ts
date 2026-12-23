@@ -19,13 +19,44 @@ export type RoleSpec = {
   falsificationMandate: string;
 };
 
+/** Persisted controller state in `steps/state.json` (never inside `dossier/`). */
+export type RunnerState = {
+  aliasSeed: string;
+  roleSeed: string;
+  slots: { originalSeatId: string; activeSeatId: string; replacedReason?: string }[];
+  triedBackups: string[];
+  effectiveArbiterId?: string;
+};
+
+export type SeatReplacement = {
+  originalSeat: string;
+  reason: string;
+  replacementSeat: string;
+};
+
+/** Single-file quote verification result preserving numbers, currencies, parentheses, and operators. */
+export type QuoteMatch = {
+  kind: "exact" | "excerpts" | "not_found";
+  file?: string;
+  omitted?: string;
+};
+
+export type PeerStanceCounts = {
+  verify: number;
+  strengthen: number;
+  challenge: number;
+  support: number;
+  amend: number;
+  oppose: number;
+  missing: number;
+};
+
 /** Anti-sycophancy or epistemic rigor warning detected programmatically. */
 export type RigorAlert = {
   round: string;
   seat: string;
   code:
     | "SYCOPHANCY_ALERT"
-    | "DIPLOMATIC_FLUFF"
     | "UNVERIFIED_AGREEMENT"
     | "PREMATURE_CAPITULATION"
     | "UNADDRESSED_CHALLENGE"
@@ -62,9 +93,16 @@ export type Run = {
   roles?: Record<string, RoleSpec>;
   /** Optional decoupled judge seat for `tribunal` mode. */
   arbiter?: Seat;
-  /** Optional backup seats used when `--failover` is active and a primary seat fails in round 1. */
+  /** Optional backup seats used when `--failover` is active and a primary seat fails. */
   fallbacks?: Seat[];
   failover?: boolean;
+  /** Opt-in Classic Council Round-2 early exit when all 6 strict consensus floors pass. */
+  quick?: boolean;
+  /** Omit 4-axis Advocate rubricScores in Tribunal Phase 4 for oversized runs. */
+  noRubric?: boolean;
+  /** Private seeds (loaded from steps/state.json when running via CLI). */
+  aliasSeed?: string;
+  roleSeed?: string;
 };
 
 // --- Classic Council Mode Types ---
@@ -110,6 +148,8 @@ export type Result = {
   unsure: string[];
   winner: string;
   close: boolean;
+  tied?: boolean;
+  stoppedEarly?: boolean;
   /** Best first. Scores are out of 100, from the other seats only. */
   standings: { seat: string; first: number; final: number; pickedBy: string[]; wrongFor: string[] }[];
   /** Whether every seat saw the others' conclusion as its own, before and after the confrontation. */
@@ -122,6 +162,7 @@ export type Result = {
   criteria: Criterion[];
   /** Seats that stopped before the end. An answer they had given stayed in the race. */
   absent: { seat: string; reason: string }[];
+  replaced?: SeatReplacement[];
   contextId: string;
   roles?: Record<string, RoleSpec>;
   rigor?: { alerts: RigorAlert[]; perSeat: Record<string, SeatRigorTelemetry> };
@@ -147,7 +188,6 @@ export type DiscoveryFiling = {
   contextId: string;
   executiveStance: string;
   verificationPerformed: string;
-  overallConfidence: number;
   issues: RawFinding[];
 };
 
@@ -170,10 +210,16 @@ export type SecondOrderFinding = {
   triggeredBy: string[];
 };
 
+export type MinorityDissent = {
+  issueId: string;
+  principle: string;
+  riskIfIgnored: string;
+};
+
 export type CrossExamFiling = {
-  crossExamSummary: string;
   reviews: Record<string, CrossExamEntry>;
   secondOrderConflicts: SecondOrderFinding[];
+  dissents: MinorityDissent[];
 };
 
 export type RebuttalEntry = {
@@ -191,14 +237,7 @@ export type ContestedVote = {
   confidence: number;
 };
 
-export type MinorityDissent = {
-  issueId: string;
-  principle: string;
-  riskIfIgnored: string;
-};
-
 export type RebuttalFiling = {
-  closingStatement: string;
   rebuttals: Record<string, RebuttalEntry>;
   votes: Record<string, ContestedVote>;
   dissents: MinorityDissent[];
@@ -220,7 +259,7 @@ export type IssueAdjudication = {
 };
 
 export type HumanEscalation = {
-  issueId: string;
+  issueIds: string[];
   question: string;
   optionA: string;
   optionB: string;
@@ -228,13 +267,23 @@ export type HumanEscalation = {
 };
 
 export type ArbiterFiling = {
+  contextId: string;
   executiveVerdict: string;
   overallConfidence: number;
-  rubricScores: Record<string, RubricScore>;
+  rubricScores?: Record<string, RubricScore>;
   adjudications: Record<string, IssueAdjudication>;
   humanEscalations: HumanEscalation[];
   deliverableMarkdown: string;
 };
+
+export type TribunalIssueStatus =
+  | "CONSENSUS_VERIFIED"
+  | "REFINED_CONSENSUS"
+  | "REFINED_UNREVIEWED"
+  | "UNREVIEWED"
+  | "CONCEDED_WITHDRAWN"
+  | "CONCEDED_DESPITE_PEER_SUPPORT"
+  | "CONTESTED_DEADLOCK";
 
 export type TribunalIssue = {
   issueId: string;
@@ -246,10 +295,12 @@ export type TribunalIssue = {
   anchor: string;
   quote: string;
   quoteVerified: boolean;
+  quoteMatch: QuoteMatch;
   claim: string;
   evidence: string;
   initialRemedy: string;
   currentRemedy: string;
+  remedyEditedInR3: boolean;
   initialConfidence: number;
   currentConfidence: number;
   falsificationTest: string;
@@ -257,7 +308,8 @@ export type TribunalIssue = {
   crossExaminations: (CrossExamEntry & { reviewerSeat: string; reviewerAlias: string })[];
   rebuttal?: RebuttalEntry;
   boardVotes: (ContestedVote & { voterSeat: string; voterAlias: string })[];
-  status: "CONSENSUS_VERIFIED" | "REFINED_CONSENSUS" | "CONCEDED_WITHDRAWN" | "CONTESTED_DEADLOCK";
+  peerCounts: PeerStanceCounts;
+  status: TribunalIssueStatus;
   supportScore: number;
   disagreementScore: number;
   adjudication?: IssueAdjudication;
@@ -284,13 +336,16 @@ export type TribunalResult = {
     totalIssues: number;
     adoptedIssues: number;
     escalatedIssues: number;
+    escalationCards: number;
+    rejectedIssues: number;
+    concededIssues: number;
     rejectedOrConcededIssues: number;
     disagreementRate: number;
     meanConfidence: number;
   };
   rigor: { alerts: RigorAlert[]; perSeat: Record<string, SeatRigorTelemetry> };
   absent: { seat: string; reason: string }[];
-  replaced?: { originalSeat: string; reason: string; replacementSeat: string }[];
+  replaced?: SeatReplacement[];
 };
 
 export type AnyResult = Result | TribunalResult;

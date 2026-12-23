@@ -59,10 +59,12 @@ node bin/council.ts start <short-name> --mode tribunal --preset lawyers --failov
 
 Useful flags:
 - `--mode tribunal` — Use 4-phase Adversarial Blackboard + Decoupled Arbiter synthesis.
-- `--preset lawyers|accountants|implementation|strategy|custom` — Assign orthogonal specialist lenses.
+- `--preset lawyers|accountants|implementation|strategy|self-improve|custom` — Assign orthogonal specialist lenses.
 - `--perspective "..."` — Lock stakeholder perspective.
 - `--role "Title::Lens::Mandate"` — Repeatable bespoke role definitions for any domain.
-- `--failover` — Automatically swap in a backup provider from `seats.json` if a primary seat hits its usage limit in Round 1.
+- `--failover` — Automatically swap in backup providers from `seats.json` if a primary seat or Arbiter fails.
+- `--quick` — (Classic `council` mode) Opt-in early stop after Round 2 only when all 6 strict consensus floors pass (`agreed`, not close, leader `>= 85`, all `right >= 8`, 0 problems, 0 unsure).
+- `--no-rubric` — (Tribunal mode) Omit the 4-axis Advocate rubric scores on oversized runs.
 - `--web` — Allow web search when current external facts are required.
 
 Tell the user which mode and seats started, about how long it takes, and that they can watch the live threads in T3 Code. End your turn and wait for completion wakeup; its last lines tell you how to publish `result.html` via `html_preview` -> `html_render`.

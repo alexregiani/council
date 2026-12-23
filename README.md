@@ -61,24 +61,24 @@ Open the **Council** project in T3 Code (or run `node bin/council.ts install-glo
 ## CLI Reference
 
 ```sh
-# Classic peer-rated Council
-node bin/council.ts start <case> [--web] [--failover]
+# Classic peer-rated Council (add --quick for opt-in Round-2 early exit on unanimous high-confidence consensus)
+council start <case> [--web] [--failover] [--quick]
 
-# Adversarial Tribunal with domain preset or custom roles
-node bin/council.ts start <case> --mode tribunal --preset lawyers --perspective "Supplier" --failover
-node bin/council.ts start <case> --mode tribunal --preset accountants --failover
-node bin/council.ts start <case> --mode tribunal --role "FDA Counsel::Regulatory approval::Reject unsupported claims" --role "Biostatistician::Trial power::Attack sample size"
+# Adversarial Tribunal with domain preset or custom roles (add --no-rubric to omit 4-axis rubric on huge runs)
+council start <case> --mode tribunal --preset lawyers --perspective "Supplier" --failover
+council start <case> --mode tribunal --preset accountants --failover
+council start <case> --mode tribunal --role "FDA Counsel::Regulatory approval::Reject unsupported claims" --role "Biostatistician::Trial power::Attack sample size"
 
 # Recursive self-improvement audit (snapshots Council's own code + searches online for SOTA upgrades)
-node bin/council.ts self-improve --failover [--focus "..."] [--no-web]
+council self-improve --failover [--focus "..."] [--no-web]
 
 # Resume an interrupted or stopped run (works for both modes, zero repeated work)
-node bin/council.ts resume <case>
+council resume <case>
 
 # List built-in role presets
-node bin/council.ts presets
+council presets
 
-# Install /council skill globally into ~/.agents/skills/council and ~/.claude/skills/council
+# Install /council globally (~/.agents, ~/.claude, ~/.claude_personal) + ~/.local/bin/council CLI shortcut
 node bin/council.ts install-global
 ```
 

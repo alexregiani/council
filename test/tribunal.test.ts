@@ -10,7 +10,7 @@ import { resolveRoles } from "../lib/presets.ts";
 import { blackboardText, page, tribunalPage, tribunalText } from "../lib/report.ts";
 import { holdTribunal } from "../lib/tribunal.ts";
 import type { Run } from "../lib/types.ts";
-import { fill, misfit } from "./stand-in.ts";
+import { fill } from "./stand-in.ts";
 
 const project = dirname(import.meta.dirname);
 
@@ -80,7 +80,7 @@ Series B Audit Committee
   assert.equal(parsed.customRoles[0].falsificationMandate, "Catch every math plug");
 });
 
-test("full 4-phase tribunal preserves anonymity, verifies quotes, catches sycophancy, and renders escalations", async () => {
+test("full 4-phase tribunal preserves anonymity, verifies quotes, enforces evidence gates, and renders escalations", async () => {
   const run = await openTribunalRun();
   const papers: Record<string, string> = {};
   const asked: { step: string; seatId: string; brief: string; thread?: string }[] = [];
@@ -110,12 +110,15 @@ test("full 4-phase tribunal preserves anonymity, verifies quotes, catches sycoph
             },
           ];
         }
-        // Make gemini attempt a rubber-stamp on its first Round 2 try -> must trigger retry!
-        if (step === "2-crossexam-gemini" && key === "stance") return "verify";
-        if (step === "2-crossexam-gemini-again" && key === "stance") return "strengthen";
-        if (step.startsWith("2-crossexam") && key === "stance") return "challenge";
+        // Make gemini submit empty counterEvidence on first R2 attempt -> must trigger stance-agnostic evidence retry!
+        if (step === "2-crossexam-gemini" && key === "counterEvidence") return "";
+        if (step === "2-crossexam-gemini-again" && key === "counterEvidence") return "Checked files/msa.md Section 7.2 directly.";
+        if (step.startsWith("2-crossexam") && key === "stance") return seat.id === "gemini" ? "strengthen" : "challenge";
         if (step.startsWith("2-crossexam") && key === "rationale") {
           return "Section 7.2 also voids consequential damages waiver unless explicitly preserved.";
+        }
+        if (step.startsWith("2-crossexam") && key === "counterEvidence") {
+          return "Verified files/msa.md Section 7.2 directly.";
         }
         if (step.startsWith("2-crossexam") && key === "secondOrderConflicts" && seat.id === "claude") {
           return [
@@ -135,8 +138,7 @@ test("full 4-phase tribunal preserves anonymity, verifies quotes, catches sycoph
           return seat.id === "gemini" ? "conceded" : "refined";
         }
         if (step.startsWith("3-rebut") && key === "decisiveEvidence") {
-          // Gemini concedes high-confidence claim with tiny text -> triggers PREMATURE_CAPITULATION alert!
-          return seat.id === "gemini" ? "ok" : "Verified Section 7.2 interaction in locked dossier and upgraded remedy.";
+          return "Verified Section 7.2 interaction in locked dossier.";
         }
         if (key === "epistemicIndependence") return 5;
         if (key === "falsificationRigor") return 4;
@@ -147,7 +149,7 @@ test("full 4-phase tribunal preserves anonymity, verifies quotes, catches sycoph
         if (key === "humanEscalations") {
           return [
             {
-              issueId: "ISS-02",
+              issueIds: ["ISS-02"],
               question: "Hold 2x ARR super-cap or allow 3x ARR fallback for enterprise procurement?",
               optionA: "Hold 2x ARR ($480K) — tighter ceiling, longer legal redline.",
               optionB: "Approve 3x ARR ($720K) fallback — faster close, covered by E&O policy.",
@@ -164,25 +166,24 @@ test("full 4-phase tribunal preserves anonymity, verifies quotes, catches sycoph
     },
   });
 
-  // Anti-sycophancy retry triggered on Gemini's rubber-stamp Round 2 submission
+  // Grounded evidence-gate retry triggered on Gemini's empty counterEvidence Round 2 submission
   assert.ok(asked.some((a) => a.step === "2-crossexam-gemini-again"));
   // Arbiter ran in its own isolated thread (undefined parent thread)
   const arbCall = asked.find((a) => a.step === "4-arbiter")!;
   assert.equal(arbCall.thread, undefined);
   assert.equal(arbCall.seatId, "arbiter");
 
-  // Strict anonymity: no paper ever mentions provider/model names
+  // Strict anonymity: no paper or filename ever mentions provider/model names or role titles in 4-blackboard
   for (const [name, content] of Object.entries(papers)) {
+    assert.doesNotMatch(name, /gpt|claude|gemini/i);
     assert.doesNotMatch(content, /gpt|claude|gemini|astra|opus|neon/i, name);
   }
+  assert.doesNotMatch(papers["4-blackboard"], /Liability, Indemnification|Commercial Mechanics|Hostile Opposing-Counsel/i);
 
   // Second-order conflict registered alongside Round 1 issues
   assert.equal(result.issues.length, 4);
   assert.ok(result.issues.some((i) => i.originRound === 2 && i.issueId === "ISS-201"));
-  // Quote verification against dossier passed
-  assert.ok(result.issues.filter((i) => i.originRound === 1).every((i) => i.quoteVerified));
-  // Premature capitulation alert recorded for Gemini
-  assert.ok(result.rigor.alerts.some((a) => a.seat === "gemini" && a.code === "PREMATURE_CAPITULATION"));
+  assert.ok(result.issues.filter((i) => i.originRound === 1).every((i) => i.quoteMatch.kind === "exact"));
 
   // Reports & XSS safety
   const html = tribunalPage(result);
@@ -192,6 +193,7 @@ test("full 4-phase tribunal preserves anonymity, verifies quotes, catches sycoph
   assert.match(html, /Anti-Sycophancy &amp; Epistemic Rigor Rubric/);
   assert.match(tribunalText(result), /Human Decisions Needed/);
   assert.match(blackboardText(result), /ISS-201/);
+  assert.match(blackboardText(result), /Disagreement split/);
 
   rmSync(run.dir, { recursive: true, force: true });
 });
@@ -205,12 +207,12 @@ test("failover hot-swaps a quota-limited primary seat to a backup seat with its 
     paper: (name) => `papers/${name}.md`,
     ask: async (step, seat, _brief, schema, thread) => {
       if (step === "1-discover-gpt") throw new Error("Usage limit reached.");
-      const value = fill(schema as any, (key) => {
+      const value = fill(schema as any, (key, path) => {
         if (key === "contextId") return run.contextId;
         if (key === "issues") {
           return [
             {
-              title: `Finding by ${seat.id}`,
+              title: `Finding by slot`,
               severity: "MAJOR",
               anchor: "files/msa.md Section 7.1",
               quote: "",
@@ -224,6 +226,8 @@ test("failover hot-swaps a quota-limited primary seat to a backup seat with its 
         }
         if (key === "stance") return "challenge";
         if (key === "rationale") return "Substantive counter-argument grounded in Section 7.";
+        if (key === "counterEvidence") return "Verified files/msa.md Section 7.1.";
+        if (key === "ruling" && path.startsWith("adjudications.")) return "adopted";
         if (key === "epistemicIndependence" || key === "falsificationRigor" || key === "evidenceGrounding" || key === "logicalCoherence") return 4;
         if (key === "confidence" || key === "overallConfidence" || key === "finalConfidence") return 82;
         return undefined;
@@ -232,7 +236,6 @@ test("failover hot-swaps a quota-limited primary seat to a backup seat with its 
     },
   });
 
-  // Still had 3 active panelists because claude-work took over gpt's seat and lawyer role!
   assert.equal(Object.keys(result.aliases).length, 3);
   assert.ok("claude-work" in result.aliases);
   assert.equal(result.roles["claude-work"].title, run.roles!.gpt.title);
@@ -266,7 +269,7 @@ test("classic council mode records anti-sycophancy alerts and optional specialis
     ask: async (step, _seat, _brief, schema, thread) => {
       const value = fill(schema as any, (key) => {
         if (key === "contextId") return run.contextId;
-        if (key === "checked") return "I completely agree with everything here, no flaws found.";
+        if (key === "checked") return "Checked calculations and facts against case.md.";
         if (key === "right" || key === "c1" || key === "c2" || key === "c3") return 9;
         if (key === "problems") return [];
         if (key === "broken") return "";
@@ -277,7 +280,6 @@ test("classic council mode records anti-sycophancy alerts and optional specialis
   });
 
   assert.ok(result.rigor!.alerts.some((a) => a.code === "SYCOPHANCY_ALERT"));
-  assert.ok(result.rigor!.alerts.some((a) => a.code === "DIPLOMATIC_FLUFF"));
   assert.match(page(result), /Anti-sycophancy alerts/);
   rmSync(dir, { recursive: true, force: true });
 });
@@ -294,13 +296,11 @@ test("CLI runs tribunal mode start, failover, crash-safe resume, and presets end
   const runCli = (...args: string[]) =>
     spawnSync(process.execPath, [join(root, "bin", "council.ts"), ...args], { env, encoding: "utf8" });
 
-  // Presets command works
   const presetsOut = runCli("presets");
   assert.equal(presetsOut.status, 0);
   assert.match(presetsOut.stdout, /"id": "lawyers"/);
   assert.match(presetsOut.stdout, /"id": "accountants"/);
 
-  // Simulate arbiter outage mid-run -> fails cleanly -> resume finishes without repeating earlier steps!
   writeFileSync(join(root, "down"), '"rubricScores"');
   const firstTry = runCli("start", "audit", "--mode", "tribunal", "--preset", "accountants");
   assert.equal(firstTry.status, 1);
@@ -308,7 +308,7 @@ test("CLI runs tribunal mode start, failover, crash-safe resume, and presets end
 
   rmSync(join(root, "down"));
   const resumed = runCli("resume", "audit");
-  assert.equal(resumed.status, 0);
+  assert.equal(resumed.status, 0, resumed.stderr);
   assert.match(resumed.stdout, /The adversarial tribunal has finished "Q4 Audit"/);
 
   const runDir = join(root, "cases", "audit", "runs", readdirSync(join(root, "cases", "audit", "runs"))[0]);
@@ -321,13 +321,12 @@ test("CLI runs tribunal mode start, failover, crash-safe resume, and presets end
   rmSync(root, { recursive: true, force: true });
 });
 
-test("self-improve snapshots Council codebase safely (excluding private cases) and runs end-to-end", () => {
+test("self-improve snapshots Council codebase safely (including SKILL.md, excluding private cases) and runs end-to-end", () => {
   const root = mkdtempSync(join(tmpdir(), "council-self-improve-"));
-  for (const part of ["bin", "lib", "seats.json", "package.json", "AGENTS.md", "README.md", ".agents"]) {
+  for (const part of ["bin", "lib", "test", "seats.json", "package.json", "AGENTS.md", "README.md", ".agents"]) {
     cpSync(join(project, part), join(root, part), { recursive: true });
   }
   symlinkSync(join(project, "node_modules"), join(root, "node_modules"));
-  // Plant a private user case to prove self-improve NEVER copies private user data into its snapshot
   mkdirSync(join(root, "cases", "secret-client"), { recursive: true });
   writeFileSync(join(root, "cases", "secret-client", "case.md"), "# Secret Client Deal\nTop secret terms.\n");
 
@@ -340,7 +339,7 @@ test("self-improve snapshots Council codebase safely (excluding private cases) a
   const dryJson = JSON.parse(dry.stdout);
   assert.equal(dryJson.web, true);
   assert.ok(existsSync(join(root, "cases", "self-improve", "sources", "lib", "council.ts")));
-  assert.ok(existsSync(join(root, "cases", "self-improve", "sources", "lib", "tribunal.ts")));
+  assert.ok(existsSync(join(root, "cases", "self-improve", "sources", "SKILL.md")));
   assert.ok(!existsSync(join(root, "cases", "self-improve", "sources", "cases")));
   assert.match(readFileSync(join(root, "cases", "self-improve", "case.md"), "utf8"), /Reduce token spend by 30%/);
 
@@ -348,6 +347,8 @@ test("self-improve snapshots Council codebase safely (excluding private cases) a
   assert.equal(live.status, 0, live.stderr);
   assert.match(live.stdout, /The adversarial tribunal has finished "Council Self-Improvement & Protocol Evolution Audit"/);
   const runDir = join(root, "cases", "self-improve", "runs", readdirSync(join(root, "cases", "self-improve", "runs"))[0]);
+  const indexMd = readFileSync(join(runDir, "dossier", "INDEX.md"), "utf8");
+  assert.match(indexMd, /files\/SKILL\.md/);
   const saved = JSON.parse(readFileSync(join(runDir, "result.json"), "utf8"));
   assert.equal(saved.preset, "self-improve");
   assert.ok(Object.values(saved.roles).some((r: any) => /SOTA Multi-Agent Research/.test(r.title)));

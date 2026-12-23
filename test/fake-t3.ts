@@ -23,8 +23,14 @@ else {
     console.log(JSON.stringify({ ...turn, status: "failed", error: "The provider is down." }));
     process.exitCode = 1;
   } else {
+    const badContext =
+      existsSync(join(home, "bad-context")) &&
+      new RegExp(readFileSync(join(home, "bad-context"), "utf8")).test(`${model} ${JSON.stringify(schema)}`);
     const output = fill(schema, (key, path) => {
-      if (key === "contextId") return contextIdIn(message);
+      if (key === "contextId") {
+        if (badContext) return "wrong-id";
+        return contextIdIn(message);
+      }
       if (key === "issues" && schema.properties?.issues?.items) {
         return [
           fill(schema.properties.issues.items, (k) =>
@@ -38,6 +44,12 @@ else {
       if (key === "confidence" || key === "overallConfidence" || key === "finalConfidence") return 85;
       if (key === "rationale" && path.startsWith("reviews.")) {
         return "Substantive falsification critique pointing to edge-case interaction in the dossier.";
+      }
+      if (key === "counterEvidence" && path.startsWith("reviews.")) {
+        return "Verified against dossier case.md Section 1.";
+      }
+      if (key === "ruling" && path.startsWith("adjudications.")) {
+        return "adopted";
       }
       return undefined;
     });

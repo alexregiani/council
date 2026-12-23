@@ -1,10 +1,11 @@
-// Builds what all three AIs share: the task, and the user's files. It is built once, fingerprinted
+// Builds what all AIs share: the task, and the user's files. It is built once, fingerprinted
 // and locked, so nobody works from anything else.
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { extract } from "./extract.ts";
 import { parseRoleSpec } from "./presets.ts";
+import { compileFile, type CompiledFile } from "./text.ts";
 import type { Criterion, Mode, RoleSpec } from "./types.ts";
 
 const RIGHT: Criterion = {
@@ -67,6 +68,25 @@ const filesIn = (folder: string): string[] =>
         .filter((path) => !path.split("/").some((part) => part.startsWith(".") || part === "node_modules"))
         .sort();
 
+/** Detect hidden dot-entries in `sources/` (other than `.DS_Store`) so skipped files are warned loudly. */
+const skippedHiddenIn = (folder: string): string[] => {
+  if (!existsSync(folder)) return [];
+  const skipped: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === ".DS_Store" || entry.name === "node_modules") continue;
+      const rel = relative(folder, join(dir, entry.name));
+      if (entry.name.startsWith(".")) {
+        skipped.push(rel);
+      } else if (entry.isDirectory()) {
+        walk(join(dir, entry.name));
+      }
+    }
+  };
+  walk(folder);
+  return skipped.sort();
+};
+
 /** Changes when any file does. INDEX.md is left out, since it states the result. */
 export const fingerprint = (folder: string): string => {
   const hash = createHash("sha256");
@@ -76,24 +96,31 @@ export const fingerprint = (folder: string): string => {
   return hash.digest("hex").slice(0, 8);
 };
 
-/** Concatenate all readable text files in a built dossier so quotes can be verified deterministically. */
-export const readDossierCorpus = (folder: string): string => {
-  const parts: string[] = [];
+/** Compile each readable text file in a built dossier separately for single-file quote verification. */
+export const compileDossierFiles = (folder: string): CompiledFile[] => {
+  const compiled: CompiledFile[] = [];
   for (const rel of filesIn(folder)) {
     if (rel === "INDEX.md" || rel.startsWith("originals/")) continue;
     try {
-      parts.push(readFileSync(join(folder, rel), "utf8"));
+      compiled.push(compileFile(rel, readFileSync(join(folder, rel), "utf8")));
     } catch {
       // skip non-text
     }
   }
-  return parts.join("\n\n");
+  return compiled;
 };
+
+/** Legacy joined corpus helper retained for callers expecting a single string. */
+export const readDossierCorpus = (folder: string): string =>
+  compileDossierFiles(folder)
+    .map((f) => f.normalized)
+    .join("\n\n");
 
 export const buildDossier = async (caseDir: string, folder: string): Promise<{ contextId: string; warnings: string[] }> => {
   const brief = readFileSync(join(caseDir, "case.md"), "utf8");
   const { title, criteria } = readCase(brief);
   const sources = join(caseDir, "sources");
+  const skippedHidden = skippedHiddenIn(sources);
   // Read first: a file that can't be read should not leave half a dossier behind.
   const reads = await Promise.all(filesIn(sources).map(async (path) => ({ path, ...(await extract(join(sources, path))) })));
 
@@ -141,5 +168,9 @@ An answer is scored on these:
 ${criteria.map(({ name, meaning }) => `- ${name}${meaning === "" ? "" : `: ${meaning}`}`).join("\n")}
 `,
   );
-  return { contextId, warnings: reads.flatMap(({ warnings }) => warnings) };
+
+  const hiddenWarnings = skippedHidden.map(
+    (rel) => `Skipped hidden path in sources/: ${rel} (rename without a leading dot to include it in the dossier).`,
+  );
+  return { contextId, warnings: [...hiddenWarnings, ...reads.flatMap(({ warnings }) => warnings)] };
 };

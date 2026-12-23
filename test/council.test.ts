@@ -119,12 +119,16 @@ test("nobody rates its own answer, and nobody is told whose it is", async () => 
 });
 
 test("every answer is read first by one AI and last by another, under a letter that stays", async () => {
-  const { papers } = await convene(await open());
+  const { papers, asked } = await convene(await open());
   const seen = (name: string, letter: string) => ["gpt", "claude", "gemini"].map((id) => priced(papers[`${name}-for-${id}`], letter));
   for (const letter of ["A", "B"]) {
     assert.equal(new Set(seen("2-rate", letter)).size, 3);
     assert.deepEqual(seen("4-rate", letter), seen("2-rate", letter));
-    assert.deepEqual(seen("3-improve", letter), seen("2-rate", letter));
+  }
+  // 3-improve briefs point to each seat's own 2-rate paper rather than duplicating inline R1 peer bodies (ISS-08 Option B)
+  for (const id of ["gpt", "claude", "gemini"]) {
+    const improveBrief = asked.find((a) => a.step === `3-improve-${id}`)!.brief;
+    assert.match(improveBrief, new RegExp(`papers/2-rate-for-${id}\\.md`));
   }
 });
 
@@ -277,7 +281,9 @@ test("one reply pasted under every criticism is sent back", async () => {
 });
 
 test("the user is told when the others would not rely on the best answer", async () => {
-  const { result } = await convene(await open(), (_, key) => (key === "right" ? 3 : undefined));
+  const { result } = await convene(await open(), (_, key) =>
+    key === "right" ? 3 : key === "problems" ? [{ quote: "", problem: "Unverified claim.", serious: true }] : undefined,
+  );
   assert.equal(result.winner, "claude");
   assert.match(page(result), /(GPT-6\.3 Astra and Gemini Neon|Gemini Neon and GPT-6\.3 Astra) would not rely on this answer/);
   assert.match(text(result), /found wrong by/);

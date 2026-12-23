@@ -2,39 +2,21 @@
 //
 // 1. answer    each AI does the task alone (optionally under orthogonal specialist roles)
 // 2. rate      each rates the others' answers, without knowing whose they are
-// 3. improve   each answers its critics and writes a better version
+// 3. improve   each answers its critics and writes a better version (unless --quick meets strict exit floor)
 // 4. rate      again, on the new versions; the best one wins
-// 5. fix       only if the winner still has serious problems: its author gets a last go at them
+// 5. fix       only if the winner still has serious problems (and not a 2-seat tie): its author gets a last go
 // 6. confirm   the others say whether that settled it, and can turn the fix down
 import * as briefs from "./briefs.ts";
 import * as papers from "./papers.ts";
 import { agreed, decide, doubters, total } from "./rating.ts";
 import { auditCouncilRigor } from "./rigor.ts";
-import type { Schema, Submission } from "./t3.ts";
+import { createSessionRunner, type Tools } from "./runner.ts";
+import { each, list, object, oneOf, TEXT, YES } from "./schema.ts";
+import type { Schema } from "./t3.ts";
 import { shuffle } from "./text.ts";
-import type { Answer, Ballot, Exchange, Improved, Problem, Reply, Result, RoleSpec, Round, Run, Seat, Verdict } from "./types.ts";
+import type { Answer, Ballot, Exchange, Improved, Problem, Reply, Result, Round, Run, Verdict } from "./types.ts";
 
-export type Tools = {
-  /** Asks one AI. The same step is only ever asked once, so a stopped council can carry on. */
-  ask: <A>(step: string, seat: Seat, brief: string, schema: Schema, thread?: string) => Promise<Submission<A>>;
-  /** Marks a step as failed for good. Once the others have gone on, the AI cannot come back into it. */
-  drop: (step: string, reason: string) => void;
-  /** Writes something for the AIs to read, and returns where it is. */
-  paper: (name: string, text: string) => string;
-};
-
-const TEXT: Schema = { type: "string" };
-const YES: Schema = { type: "boolean" };
-const oneOf = (...words: string[]): Schema => ({ type: "string", enum: words });
-const list = (items: Schema, most: number): Schema => ({ type: "array", items, maxItems: most });
-/** Every key has to be there, and no other. */
-const object = (properties: Record<string, Schema>): Schema => ({
-  type: "object",
-  properties,
-  required: Object.keys(properties),
-  additionalProperties: false,
-});
-const each = (keys: string[], entry: Schema): Schema => object(Object.fromEntries(keys.map((key) => [key, entry])));
+export type { Tools } from "./runner.ts";
 
 const ANSWER = object({ contextId: TEXT, answer: TEXT, unsure: list(TEXT, 3) });
 const ballot = (run: Run, letters: string[]): Schema =>
@@ -75,100 +57,53 @@ const unfit = ({ answer, replies = {} }: Improved): string | null => {
 
 type Raised = Problem & { from: string };
 
-export const hold = async (run: Run, { ask, drop, paper }: Tools): Promise<Result> => {
-  const absent: Result["absent"] = [];
-  const threads: Record<string, string> = {};
-  let seats = [...run.seats];
-  const allSeatsById = new Map<string, Seat>(run.seats.map((s) => [s.id, s]));
-  const activeRoles: Record<string, RoleSpec> | undefined = run.roles ? { ...run.roles } : undefined;
-  const fallbackQueue = run.failover && run.fallbacks ? [...run.fallbacks] : [];
+export const hold = async (run: Run, tools: Tools): Promise<Result> => {
+  const runner = createSessionRunner(run, tools, run.roles);
+  const rightId = run.criteria[0].id;
 
-  /** Asks one AI, and once more when what it hands in cannot be used. */
-  const get = async <A>(step: string, seat: Seat, brief: string, schema: Schema, flaw: (value: A) => string | null = () => null): Promise<A> => {
-    const first = await ask<A>(step, seat, brief, schema, threads[seat.id]);
-    threads[seat.id] = first.thread;
-    const problem = flaw(first.value);
-    if (problem === null) return first.value;
-    const second = await ask<A>(`${step}-again`, seat, briefs.again(problem), schema, first.thread);
-    const still = flaw(second.value);
-    if (still !== null) throw new Error(still);
-    return second.value;
-  };
-  /** The same question to every seat at once. One that fails is asked nothing more, and the rest go on. */
-  const round = async <A>(
-    name: string,
-    question: (seat: Seat) => { brief: string; schema: Schema },
-    flaw: (value: A) => string | null,
-    allowFailover = false,
-  ): Promise<Record<string, A>> => {
-    const given: Record<string, A> = {};
-    const gone: Result["absent"] = [];
-    const replacements: Seat[] = [];
-
-    await Promise.all(
-      seats.map(async (seat) => {
-        try {
-          const { brief, schema } = question(seat);
-          given[seat.id] = await get(`${name}-${seat.id}`, seat, brief, schema, flaw);
-        } catch (error) {
-          const reason = (error as Error).message;
-          gone.push({ seat: seat.id, reason });
-          if (allowFailover && fallbackQueue.length > 0) {
-            const backup = fallbackQueue.shift()!;
-            if (!allSeatsById.has(backup.id)) {
-              allSeatsById.set(backup.id, backup);
-              if (activeRoles?.[seat.id]) activeRoles[backup.id] = activeRoles[seat.id];
-              try {
-                const { brief, schema } = question(backup);
-                given[backup.id] = await get(`${name}-${backup.id}`, backup, brief, schema, flaw);
-                replacements.push(backup);
-              } catch (backupError) {
-                gone.push({ seat: backup.id, reason: (backupError as Error).message });
-              }
-            }
-          }
-        }
-      }),
-    );
-    absent.push(...gone);
-    seats = [...seats.filter(({ id }) => id in given), ...replacements];
-    if (seats.length < 2) {
-      const reasons = absent.map(({ seat, reason }) => `${allSeatsById.get(seat)?.name ?? seat}: ${reason}`);
-      throw new Error(`It takes two AIs to rate each other, and ${seats.length} is left. ${reasons.join(" ")}`);
-    }
-    for (const { seat, reason } of gone) drop(`${name}-${seat}`, reason);
-    // In the order of the seats, whoever finished first: the numbers of the criticisms hang on it.
-    return Object.fromEntries(seats.map(({ id }) => [id, given[id]]));
-  };
-
-  const alone = await round<Answer>(
-    "1-answer",
-    (seat) => ({ brief: briefs.answer(run, activeRoles?.[seat.id]), schema: ANSWER }),
-    ({ contextId, answer }) =>
+  const alone = await runner.runRound<Answer>({
+    name: "1-answer",
+    question: (seat) => ({ brief: briefs.answer(run, runner.roles?.[seat.id]), schema: ANSWER }),
+    flaw: ({ contextId, answer }) =>
       contextId.trim() !== run.contextId
         ? "it does not give the context ID in INDEX.md, so the shared files were not read."
         : answer.trim() === ""
           ? "the answer is empty."
           : null,
-    true,
-  );
+    allowFailover: true,
+    minQuorumReason: "rate each other",
+  });
 
-  // The authors sit in a circle, and each reads on from its own place. So every answer is read first
-  // as often as last, and each AI knows an answer by the same letter to the end.
-  const circle = shuffle(seats.map(({ id }) => id), run.id);
+  // The authors sit in a circle seeded by private aliasSeed so every answer is read first as often as last.
+  const circle = shuffle(runner.activeSeats().map(({ id }) => id), runner.state.aliasSeed);
   const seen = Object.fromEntries(
     circle.map((id, at) => [id, [...circle.slice(at + 1), ...circle.slice(0, at)].map((author, n) => ({ letter: "ABCD"[n], author }))]),
   );
-  const rate = async (name: string, brief: (run: Run, file: string, many: boolean) => string, show: (author: string) => Omit<papers.Shown, "letter">): Promise<Round> => {
-    const ballots = await round<Ballot>(
+
+  const ratePaperPaths: Record<string, string> = {};
+  const rate = async (
+    name: string,
+    brief: (run: Run, file: string, many: boolean) => string,
+    show: (author: string) => Omit<papers.Shown, "letter">,
+  ): Promise<Round> => {
+    const ballots = await runner.runRound<Ballot>({
       name,
-      ({ id }) => {
-        const file = paper(`${name}-for-${id}`, papers.answers(seen[id].map(({ letter, author }) => ({ letter, ...show(author) }))));
+      question: ({ id }) => {
+        const file = tools.paper(`${name}-for-${id}`, papers.answers(seen[id].map(({ letter, author }) => ({ letter, ...show(author) }))));
+        if (name === "2-rate") ratePaperPaths[id] = file;
         return { brief: brief(run, file, seen[id].length > 1), schema: ballot(run, seen[id].map(({ letter }) => letter)) };
       },
-      ({ answers }) =>
-        Object.values(answers).some(({ checked }) => checked.trim() === "") ? "it scores answers without checking them." : null,
-    );
+      flaw: ({ answers }) => {
+        const values = Object.values(answers);
+        if (values.some(({ checked }) => checked.trim() === "")) {
+          return "it scores answers without checking them.";
+        }
+        if (values.some((rating) => rating.scores[rightId] < 5 && rating.problems.length === 0)) {
+          return "it gives less than 5 for being right without listing any problem.";
+        }
+        return null;
+      },
+    });
     const authorOf = (rater: string, mark: string) => seen[rater].find(({ letter }) => letter === mark)?.author ?? rater;
     return {
       given: Object.entries(ballots).flatMap(([rater, { answers }]) =>
@@ -182,31 +117,84 @@ export const hold = async (run: Run, { ask, drop, paper }: Tools): Promise<Resul
       picks: Object.entries(ballots).map(([rater, { pick, why }]) => ({ rater, pick: authorOf(rater, pick), why })),
     };
   };
+
   /** Everything the others hold against one answer, the serious first, mixed so that no order gives a critic away. */
   const against = (author: string, { given }: Round): Raised[] =>
     shuffle(
       given.filter((rating) => rating.author === author).flatMap(({ rater, problems }) => problems.map((problem) => ({ ...problem, from: rater }))),
-      `${run.id}/${author}`,
+      `${runner.state.aliasSeed}/${author}`,
     ).sort((one, other) => Number(other.serious) - Number(one.serious));
   const answered = (problems: Raised[], replies: Record<string, Reply> = {}): Exchange[] =>
     problems.map((problem, at) => ({ ...problem, ...replies[`P${at + 1}`] }));
 
   const firstRound = await rate("2-rate", briefs.rate, (author) => alone[author]);
+  const firstDecision = decide(firstRound, run.criteria);
+
+  // Opt-in --quick (ISS-08 Option B): exit after 2-rate ONLY when all 6 strict consensus floors pass.
+  const canExitEarly =
+    run.quick === true &&
+    agreed(firstRound) &&
+    !firstDecision.close &&
+    firstDecision.scores[firstDecision.order[0]] >= 85 &&
+    firstRound.given.every((g) => g.scores[rightId] >= 8) &&
+    firstRound.given.every((g) => g.problems.length === 0) &&
+    alone[firstDecision.order[0]].unsure.length === 0;
+
+  if (canExitEarly) {
+    const [winner] = firstDecision.order;
+    const rigor = auditCouncilRigor(
+      [...runner.allSeatsById.keys()],
+      { first: firstRound, final: firstRound },
+      [],
+    );
+    return {
+      title: run.title,
+      answer: alone[winner].answer,
+      unsure: alone[winner].unsure,
+      winner,
+      close: false,
+      stoppedEarly: true,
+      standings: firstDecision.order.map((seat) => ({
+        seat,
+        first: firstDecision.scores[seat],
+        final: firstDecision.scores[seat],
+        pickedBy: firstRound.picks.filter(({ rater, pick }) => pick === seat && rater !== seat).map(({ rater }) => rater),
+        wrongFor: doubters(firstRound, seat, run.criteria),
+      })),
+      agreed: { first: true, final: true },
+      rounds: { first: firstRound, final: firstRound },
+      confrontation: [],
+      disputed: [],
+      others: firstDecision.order.slice(1).map((seat) => ({ seat, answer: alone[seat].answer })),
+      names: Object.fromEntries([...runner.allSeatsById.entries()].map(([id, s]) => [id, s.name])),
+      criteria: run.criteria,
+      absent: runner.absent,
+      ...(runner.replaced.length > 0 ? { replaced: runner.replaced } : {}),
+      contextId: run.contextId,
+      ...(runner.roles ? { roles: runner.roles } : {}),
+      rigor,
+    };
+  }
+
   const raised = Object.fromEntries(circle.map((id) => [id, against(id, firstRound)]));
-  const better = await round<Improved>(
-    "3-improve",
-    ({ id }) => {
+  const better = await runner.runRound<Improved>({
+    name: "3-improve",
+    question: ({ id }) => {
       const others = seen[id].map(({ letter, author }) => ({
         letter,
         answer: alone[author].answer,
         liked: firstRound.given.filter((rating) => rating.author === author).map(({ best }) => best),
         flaws: raised[author].filter(({ serious, from }) => serious && from !== id),
       }));
-      const file = paper(`3-improve-for-${id}`, papers.review(raised[id], alone[id].answer, others));
-      return { brief: briefs.improve(file), schema: improved(raised[id]) };
+      const file = tools.paper(
+        `3-improve-for-${id}`,
+        papers.review(raised[id], alone[id].answer, others, Boolean(ratePaperPaths[id])),
+      );
+      return { brief: briefs.improve(file, ratePaperPaths[id]), schema: improved(raised[id]) };
     },
-    unfit,
-  );
+    flaw: unfit,
+  });
+
   // An AI that had to stop is out as a rater, but what it wrote can still be the best answer.
   const latest: Record<string, { answer: string; unsure: string[] }> = { ...alone, ...better };
   const exchanges = Object.fromEntries(Object.entries(better).map(([id, { replies }]) => [id, answered(raised[id], replies)]));
@@ -219,52 +207,68 @@ export const hold = async (run: Run, { ask, drop, paper }: Tools): Promise<Resul
   const { order, scores, close } = decide(finalRound, run.criteria);
   const [winner] = order;
 
+  const isTwoSeatTie = order.length === 2 && close;
   let { answer, unsure } = latest[winner];
   let disputed: Result["disputed"] = [];
-  const serious = against(winner, finalRound).filter((problem) => problem.serious);
-  if (serious.length > 0) {
-    try {
-      const author = allSeatsById.get(winner)!;
-      const fixed = await get<Improved>("5-fix", author, briefs.fix(paper("5-fix", papers.open(serious, answer))), improved(serious), unfit);
-      const dealt = answered(serious, fixed.replies);
-      const check = paper("6-confirm", papers.last(fixed.answer, dealt, answer));
-      const said = await Promise.all(
-        seats
-          .filter(({ id }) => id !== winner)
-          .map(async (seat) => {
-            try {
-              return [{ from: seat.id, ...(await get<Verdict>(`6-confirm-${seat.id}`, seat, briefs.confirm(check), verdict(serious))) }];
-            } catch (error) {
-              absent.push({ seat: seat.id, reason: (error as Error).message });
-              return [];
-            }
-          }),
-      );
-      const verdicts = said.flat();
-      const broken = verdicts.filter((each) => each.broken.trim() !== "");
-      if (verdicts.length === 0) throw new Error("nobody was left to check the correction.");
-      if (verdicts.filter(({ send }) => send === "earlier").length > verdicts.length / 2) {
-        throw new Error(["the correction did more harm than good.", ...broken.map((each) => each.broken)].join(" "));
+
+  if (isTwoSeatTie) {
+    // ISS-06: With 2 raters in a mutual self-pick tie, strictness bias cannot be separated from quality.
+    // Skip winner-only 5-fix and present both tied final drafts neutrally.
+    answer = `# Tied Answer 1\n\n${latest[order[0]].answer.trim()}\n\n---\n\n# Tied Answer 2\n\n${latest[order[1]].answer.trim()}`;
+    unsure = [...new Set([...latest[order[0]].unsure, ...latest[order[1]].unsure])];
+  } else {
+    const serious = against(winner, finalRound).filter((problem) => problem.serious);
+    if (serious.length > 0) {
+      try {
+        const author = runner.allSeatsById.get(winner)!;
+        const fixed = await runner.get<Improved>(
+          "5-fix",
+          author,
+          briefs.fix(tools.paper("5-fix", papers.open(serious, answer))),
+          improved(serious),
+          unfit,
+        );
+        const dealt = answered(serious, fixed.replies);
+        const check = tools.paper("6-confirm", papers.last(fixed.answer, dealt, answer));
+        const said = await Promise.all(
+          runner
+            .activeSeats()
+            .filter(({ id }) => id !== winner)
+            .map(async (seat) => {
+              try {
+                return [{ from: seat.id, ...(await runner.get<Verdict>(`6-confirm-${seat.id}`, seat, briefs.confirm(check), verdict(serious))) }];
+              } catch (error) {
+                runner.absent.push({ seat: seat.id, reason: (error as Error).message });
+                return [];
+              }
+            }),
+        );
+        const verdicts = said.flat();
+        const broken = verdicts.filter((each) => each.broken.trim() !== "");
+        if (verdicts.length === 0) throw new Error("nobody was left to check the correction.");
+        if (verdicts.filter(({ send }) => send === "earlier").length > verdicts.length / 2) {
+          throw new Error(["the correction did more harm than good.", ...broken.map((each) => each.broken)].join(" "));
+        }
+        disputed = [
+          ...dealt.flatMap(({ problem, reply }, at) =>
+            verdicts.flatMap(({ from, problems: { [`P${at + 1}`]: one } }) => (one.settled ? [] : [{ from, problem, reply, why: one.why }])),
+          ),
+          ...broken.map((each) => ({ from: each.from, problem: each.broken, reply: "", why: "The last correction brought this in." })),
+        ];
+        ({ answer, unsure } = fixed);
+      } catch (error) {
+        // The answer goes out as it was rated, together with what is still wrong with it.
+        disputed = serious.map(({ from, problem }) => ({ from, problem, reply: "", why: `This was not corrected: ${(error as Error).message}` }));
       }
-      disputed = [
-        ...dealt.flatMap(({ problem, reply }, at) =>
-          verdicts.flatMap(({ from, problems: { [`P${at + 1}`]: one } }) => (one.settled ? [] : [{ from, problem, reply, why: one.why }])),
-        ),
-        ...broken.map((each) => ({ from: each.from, problem: each.broken, reply: "", why: "The last correction brought this in." })),
-      ];
-      ({ answer, unsure } = fixed);
-    } catch (error) {
-      // The answer goes out as it was rated, together with what is still wrong with it.
-      disputed = serious.map(({ from, problem }) => ({ from, problem, reply: "", why: `This was not corrected: ${(error as Error).message}` }));
     }
   }
 
-  const before = decide(firstRound, run.criteria).scores;
+  const before = firstDecision.scores;
   const confrontation = order
     .filter((author) => author in better)
     .map((author) => ({ author, exchanges: exchanges[author], changes: better[author].changes }));
   const rigor = auditCouncilRigor(
-    [...allSeatsById.keys()],
+    [...runner.allSeatsById.keys()],
     { first: firstRound, final: finalRound },
     confrontation,
   );
@@ -275,6 +279,7 @@ export const hold = async (run: Run, { ask, drop, paper }: Tools): Promise<Resul
     unsure,
     winner,
     close,
+    ...(isTwoSeatTie ? { tied: true } : {}),
     standings: order.map((seat) => ({
       seat,
       first: before[seat],
@@ -287,11 +292,12 @@ export const hold = async (run: Run, { ask, drop, paper }: Tools): Promise<Resul
     confrontation,
     disputed,
     others: order.slice(1).map((seat) => ({ seat, answer: latest[seat].answer })),
-    names: Object.fromEntries([...allSeatsById.entries()].map(([id, s]) => [id, s.name])),
+    names: Object.fromEntries([...runner.allSeatsById.entries()].map(([id, s]) => [id, s.name])),
     criteria: run.criteria,
-    absent,
+    absent: runner.absent,
+    ...(runner.replaced.length > 0 ? { replaced: runner.replaced } : {}),
     contextId: run.contextId,
-    ...(activeRoles ? { roles: activeRoles } : {}),
+    ...(runner.roles ? { roles: runner.roles } : {}),
     rigor,
   };
 };

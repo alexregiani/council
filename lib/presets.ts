@@ -1,4 +1,5 @@
 // Orthogonal adversarial role presets so panelists do not hunt the same obvious points.
+import { shuffle } from "./text.ts";
 import type { RoleSpec, Seat } from "./types.ts";
 
 export type Preset = {
@@ -246,13 +247,28 @@ export const parseRoleSpec = (raw: string, index: number): RoleSpec => {
   };
 };
 
-/** Resolve role assignments per seat id. Returns undefined when no preset/custom roles are requested in classic `council` mode. */
+/**
+ * Resolve role assignments per seat id.
+ * When using preset roles with a private `roleSeed`, shuffles roles across seats so `seats.json` index
+ * does not deterministically map to a fixed specialist role; preserves user order for explicit `--role` specs.
+ */
 export const resolveRoles = (
   seats: Seat[],
-  { preset, customRoles = [], force = false }: { preset?: string; customRoles?: RoleSpec[]; force?: boolean } = {},
+  {
+    preset,
+    customRoles = [],
+    force = false,
+    roleSeed,
+  }: { preset?: string; customRoles?: RoleSpec[]; force?: boolean; roleSeed?: string } = {},
 ): Record<string, RoleSpec> | undefined => {
   if (!force && !preset && customRoles.length === 0) return undefined;
   const base = PRESETS[preset ?? "custom"] ?? PRESETS.custom;
-  const pool = customRoles.length > 0 ? [...customRoles, ...base.roles, ...EXTRA_ROLES] : [...base.roles, ...EXTRA_ROLES];
-  return Object.fromEntries(seats.map((seat, idx) => [seat.id, pool[idx % pool.length]]));
+  if (customRoles.length > 0) {
+    const pool = [...customRoles, ...base.roles, ...EXTRA_ROLES];
+    return Object.fromEntries(seats.map((seat, idx) => [seat.id, pool[idx % pool.length]]));
+  }
+  const pool = [...base.roles, ...EXTRA_ROLES];
+  const slice = seats.map((_, idx) => pool[idx % pool.length]);
+  const assigned = roleSeed ? shuffle(slice, roleSeed) : slice;
+  return Object.fromEntries(seats.map((seat, idx) => [seat.id, assigned[idx]]));
 };
