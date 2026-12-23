@@ -49,10 +49,25 @@ const installGlobal = (): void => {
     join(home, ".agents", "skills", "council"),
     join(home, ".claude", "skills", "council"),
     ...(existsSync(join(home, ".claude_personal")) ? [join(home, ".claude_personal", "skills", "council")] : []),
+    ...(existsSync(join(home, ".codex")) ? [join(home, ".codex", "skills", "council")] : []),
+    ...(existsSync(join(home, ".gemini", "config")) ? [join(home, ".gemini", "config", "skills", "council")] : []),
   ];
   for (const dir of targets) {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "SKILL.md"), patched);
+  }
+
+  // Also install flat slash-command files for Claude Code accounts so `/council` shows immediately in autocomplete.
+  const commandTargets = [
+    join(home, ".claude", "commands", "council.md"),
+    ...(existsSync(join(home, ".claude_personal"))
+      ? [join(home, ".claude_personal", "commands", "council.md")]
+      : []),
+  ];
+  const cmdBody = `---\ndescription: Run a multi-provider Council or Adversarial Tribunal (GPT, Claude, Gemini)\nargument-hint: [optional task or files]\n---\n\nFollow the instructions in \`${join(home, ".agents", "skills", "council", "SKILL.md")}\` for: "$ARGUMENTS"\n`;
+  for (const file of commandTargets) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, cmdBody);
   }
 
   let cliBin: string | null = null;
@@ -63,7 +78,7 @@ const installGlobal = (): void => {
     chmodSync(cliBin, 0o755);
   }
 
-  console.log(JSON.stringify({ installedGlobalSkills: targets, cliBin, projectRoot: root }, null, 2));
+  console.log(JSON.stringify({ installedGlobalSkills: targets, installedCommands: commandTargets, cliBin, projectRoot: root }, null, 2));
 };
 
 type StartOpts = {
