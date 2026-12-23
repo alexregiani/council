@@ -2,6 +2,33 @@
 
 Ask anything — or hand over a Word contract, Excel financial model, PDF, or codebase. GPT, Claude, and Gemini work from the exact same locked dossier in **T3 Code** on the subscriptions you already have, argue rigorously without knowing whose work is whose, and hand back a verified result + interactive report.
 
+## Quick Start
+
+### Prerequisites
+- **Node.js `>= 22.18`** (uses native TypeScript stripping)
+- **[T3 Code](https://github.com/pingdotgg/t3code)** installed and running (CLI at `~/.t3/bin/t3`, or set `T3CODE_CLI_PATH`)
+- At least **2 AI providers** signed in inside T3 Code (3+ from different model families recommended)
+- *(Optional)* macOS `textutil` for legacy `.doc` / `.rtf` / `.odt` files (`.docx`, `.xlsx`, `.xlsm`, `.xls`, `.ods`, `.pdf`, images, CSV, and code work cross-platform)
+
+### Install & Configure
+```sh
+git clone https://github.com/alexregiani/council.git
+cd council
+npm install
+npm test
+```
+
+1. **Customize `seats.json`** to match your own T3 Code provider instance IDs and models (2–5 primary `seats`, an optional decoupled `arbiter` for tribunal mode, and optional `fallbacks` for `--failover`).
+2. **Register the folder as a project in T3 Code** (or run `node bin/council.ts install-global` to install the `/council` skill globally for `~/.agents/skills/council` and `~/.claude/skills/council`).
+3. **Run your first case** either by asking in a T3 Code thread inside this project, or manually from the CLI:
+   ```sh
+   mkdir -p cases/my-case/sources
+   # Add your task in cases/my-case/case.md (starting with "# Short Title")
+   # Drop any Word, Excel, PDF, CSV, image, or code files into cases/my-case/sources/
+   node bin/council.ts start my-case --mode tribunal --preset lawyers --failover
+   ```
+   *(All user material inside `cases/` is gitignored and never leaves your machine except to your configured providers.)*
+
 ## Two Modes in One Project
 
 ### 1. Classic Council (`council` — Default, Best Answer Wins)
@@ -58,5 +85,5 @@ node bin/council.ts install-global
 ## Good to Know
 
 - **Quota failover (`--failover`):** If a primary seat in `seats.json` (like Codex) hits its usage limit in Round 1, `--failover` automatically swaps in a configured backup seat from `fallbacks` in `seats.json` to keep a full 3-AI panel running. Without `--failover`, Council continues cleanly with the remaining 2 seats.
-- **Self-audits:** You can audit Council itself by copying a snapshot of `lib/`, `bin/`, and `seats.json` into `cases/self-audit/sources/` and running `node bin/council.ts start self-audit --mode tribunal --preset implementation`.
+- **Self-audits:** Run `node bin/council.ts self-improve --failover` to snapshot Council's own codebase (excluding private `cases/`), research newer multi-agent workflows online, and hand back a Plan-Mode Evolution Blueprint without modifying files.
 - **Tests:** Run `npm test` after any change.
