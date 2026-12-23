@@ -1,0 +1,48 @@
+{
+  "seats": [
+    {
+      "id": "gpt",
+      "name": "GPT-6.3 Astra",
+      "instance": "codex",
+      "model": "gpt-6.3-astra",
+      "options": { "reasoningEffort": "high" }
+    },
+    {
+      "id": "claude",
+      "name": "Claude Opus 5.6",
+      "instance": "claude_agent_personal",
+      "model": "claude-opus-5-6",
+      "options": { "effort": "high" }
+    },
+    {
+      "id": "gemini",
+      "name": "Gemini Neon",
+      "instance": "antigravity",
+      "model": "gemini-4-neon",
+      "options": { "thought_level": "high" }
+    }
+  ],
+  "arbiter": {
+    "id": "arbiter",
+    "name": "Gemini Carbon (Arbiter)",
+    "instance": "antigravity",
+    "model": "gemini-4-carbon",
+    "options": { "thought_level": "high" }
+  },
+  "fallbacks": [
+    {
+      "id": "claude-work",
+      "name": "Claude Opus 5.6 (Work)",
+      "instance": "claudeAgent",
+      "model": "claude-opus-5-6",
+      "options": { "effort": "high" }
+    },
+    {
+      "id": "gemini-carbon",
+      "name": "Gemini Carbon",
+      "instance": "antigravity",
+      "model": "gemini-4-carbon",
+      "options": { "thought_level": "high" }
+    }
+  ]
+}

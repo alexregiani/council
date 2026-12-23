@@ -1,0 +1,145 @@
+// Builds what all three AIs share: the task, and the user's files. It is built once, fingerprinted
+// and locked, so nobody works from anything else.
+import { createHash } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { extract } from "./extract.ts";
+import { parseRoleSpec } from "./presets.ts";
+import type { Criterion, Mode, RoleSpec } from "./types.ts";
+
+const RIGHT: Criterion = {
+  id: "right",
+  name: "Right",
+  meaning: "nothing in it is wrong: the facts, the reasoning and the sums hold up, and it does what was asked",
+};
+const USUAL = [
+  "Useful: the user could act on it today",
+  "Complete: it covers what matters and leaves out what does not",
+  "Clear: the reader gets it the first time",
+];
+const HEADING = /^##\s+What a good answer does\s*$/im;
+
+const sectionOf = (markdown: string, heading: RegExp): string =>
+  (markdown.split(heading)[1]?.split(/^##\s/m)[0] ?? "").trim();
+
+export type ParsedCase = {
+  title: string;
+  criteria: Criterion[];
+  mode?: Mode;
+  preset?: string;
+  perspective?: string;
+  customRoles: RoleSpec[];
+};
+
+/** The title, scoring criteria, and optional mode/preset/perspective/roles from case.md. */
+export const readCase = (markdown: string): ParsedCase => {
+  const title = /^#\s+(.+)$/m.exec(markdown)?.[1].trim();
+  if (title === undefined) throw new Error("case.md needs a title on its first line, such as: # Pricing for the new plan");
+  const section = markdown.split(HEADING)[1]?.split(/^##\s/m)[0] ?? "";
+  const listed = [...section.matchAll(/^[-*]\s+(.+)$/gm)].map((line) => line[1].trim());
+  if (listed.length > 6) throw new Error("Six things a good answer does is the most the AIs can weigh well. Cut the list.");
+  const own = (listed.length > 0 ? listed : USUAL).map((line, at) => {
+    const [name, ...meaning] = line.split(":");
+    return { id: `c${at + 1}`, name: name.trim(), meaning: meaning.join(":").trim() };
+  });
+
+  const rawMode = sectionOf(markdown, /^##\s+Mode\s*$/im).split(/\s+/)[0]?.toLowerCase();
+  const mode: Mode | undefined = rawMode === "tribunal" || rawMode === "council" ? rawMode : undefined;
+
+  const rawPreset = sectionOf(markdown, /^##\s+Preset\s*$/im).split(/\s+/)[0]?.toLowerCase();
+  const preset = rawPreset || undefined;
+
+  const perspective = sectionOf(markdown, /^##\s+Perspective\s*$/im) || undefined;
+
+  const rolesSection = sectionOf(markdown, /^##\s+Roles\s*$/im);
+  const customRoles = [...rolesSection.matchAll(/^[-*]\s+(.+)$/gm)].map((m, i) => parseRoleSpec(m[1].trim(), i));
+
+  return { title, criteria: [RIGHT, ...own], mode, preset, perspective, customRoles };
+};
+
+/** Every file in a folder, by its path from there. Hidden files stay out. */
+const filesIn = (folder: string): string[] =>
+  !existsSync(folder)
+    ? []
+    : readdirSync(folder, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => relative(folder, join(entry.parentPath, entry.name)))
+        .filter((path) => !path.split("/").some((part) => part.startsWith(".") || part === "node_modules"))
+        .sort();
+
+/** Changes when any file does. INDEX.md is left out, since it states the result. */
+export const fingerprint = (folder: string): string => {
+  const hash = createHash("sha256");
+  for (const path of filesIn(folder).filter((name) => name !== "INDEX.md")) {
+    hash.update(path).update("\0").update(readFileSync(join(folder, path)));
+  }
+  return hash.digest("hex").slice(0, 8);
+};
+
+/** Concatenate all readable text files in a built dossier so quotes can be verified deterministically. */
+export const readDossierCorpus = (folder: string): string => {
+  const parts: string[] = [];
+  for (const rel of filesIn(folder)) {
+    if (rel === "INDEX.md" || rel.startsWith("originals/")) continue;
+    try {
+      parts.push(readFileSync(join(folder, rel), "utf8"));
+    } catch {
+      // skip non-text
+    }
+  }
+  return parts.join("\n\n");
+};
+
+export const buildDossier = async (caseDir: string, folder: string): Promise<{ contextId: string; warnings: string[] }> => {
+  const brief = readFileSync(join(caseDir, "case.md"), "utf8");
+  const { title, criteria } = readCase(brief);
+  const sources = join(caseDir, "sources");
+  // Read first: a file that can't be read should not leave half a dossier behind.
+  const reads = await Promise.all(filesIn(sources).map(async (path) => ({ path, ...(await extract(join(sources, path))) })));
+
+  // The AIs only read. This keeps a slip by one of them from changing what the others see.
+  const lock = (path: string) => chmodSync(path, 0o444);
+  const write = (path: string, text: string) => {
+    mkdirSync(dirname(join(folder, path)), { recursive: true });
+    writeFileSync(join(folder, path), text);
+    lock(join(folder, path));
+  };
+  const copy = (path: string, to: string) => {
+    mkdirSync(dirname(join(folder, to)), { recursive: true });
+    copyFileSync(join(sources, path), join(folder, to));
+    lock(join(folder, to));
+  };
+  write("case.md", brief);
+  const list = ["- case.md: the task"];
+  for (const { path, text, plain } of reads) {
+    if (plain) {
+      copy(path, `files/${path}`);
+      list.push(`- files/${path}`);
+    } else {
+      copy(path, `originals/${path}`);
+      if (text === null) list.push(`- originals/${path}: an image, open it directly`);
+      else {
+        write(`files/${path}.md`, text);
+        list.push(`- files/${path}.md: the full text of originals/${path}`);
+      }
+    }
+  }
+
+  const contextId = fingerprint(folder);
+  write(
+    "INDEX.md",
+    `# ${title}
+
+Context ID: ${contextId}
+
+Read these in full:
+
+${list.join("\n")}
+
+An answer is scored on these:
+
+${criteria.map(({ name, meaning }) => `- ${name}${meaning === "" ? "" : `: ${meaning}`}`).join("\n")}
+`,
+  );
+  return { contextId, warnings: reads.flatMap(({ warnings }) => warnings) };
+};

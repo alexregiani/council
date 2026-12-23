@@ -1,0 +1,5 @@
+node_modules/
+# What you ask, and the files that go with it, stay out of the repository.
+cases/*
+!cases/.gitkeep
+.DS_Store
