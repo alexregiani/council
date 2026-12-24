@@ -190,6 +190,28 @@ export const tribunalText = (result: TribunalResult): string => {
     ),
     "# Final Deliverable",
     result.answer,
+    ...(result.verification && result.verification.status !== "skipped"
+      ? [
+          "# Post-Synthesis Verification",
+          `- Status: **${result.verification.status.toUpperCase()}** (${result.verification.approvals}/${result.verification.reviewers} immediate approvals)`,
+          ...(result.verification.resolutions ?? []).map(
+            (r) => `- ${r.id} [${r.action.toUpperCase()}] (${r.summary}): ${r.explanation}`,
+          ),
+        ]
+      : []),
+    ...(result.swarm
+      ? [
+          "# Sharded Swarm Pre-Scan",
+          `- Scanned ${result.swarm.shardCount} semantic shards and surfaced ${result.swarm.candidateCount} localized candidate(s) prior to Blind Discovery.`,
+        ]
+      : []),
+    ...(result.artifacts && (result.artifacts.files.length > 0 || result.artifacts.checks.length > 0)
+      ? [
+          "# Exported Deliverables & Deterministic Checks",
+          ...result.artifacts.files.map((f) => `- File (${f.kind.toUpperCase()}): \`${f.path}\``),
+          ...result.artifacts.checks.map((c) => `- [${c.passed ? "PASS" : "FAIL"}] ${c.target}: ${c.detail}`),
+        ]
+      : []),
     ...section(
       "Human Decisions Needed",
       result.humanEscalations.map(
@@ -387,8 +409,26 @@ footer p + p { margin-top: 6px; }
 }
 `;
 
+const renderArtifactsHtml = (artifacts?: Result["artifacts"]): string => {
+  if (!artifacts || (artifacts.files.length === 0 && artifacts.checks.length === 0)) return "";
+  const filesList =
+    artifacts.files.length === 0
+      ? ""
+      : `<p><b>Exported files:</b> ${artifacts.files.map((f) => `<code>${escape(f.path)}</code>`).join(" · ")}</p>`;
+  const checksList =
+    artifacts.checks.length === 0
+      ? ""
+      : `<ul>${artifacts.checks
+          .map(
+            (c) =>
+              `<li><span class="pill ${c.passed ? "pill-ok" : "pill-bad"}">${c.passed ? "PASS" : "FAIL"}</span> <b>${escape(c.target)}:</b> ${escape(c.detail)}</li>`,
+          )
+          .join("")}</ul>`;
+  return `<h2>Deliverable Files &amp; Deterministic Checks</h2><div class="card">${filesList}${checksList}</div>`;
+};
+
 export const page = (result: Result): string => {
-  const { title, answer, unsure, winner, disputed, others, names, rounds, contextId, rigor, standings, close, tied } = result;
+  const { title, answer, unsure, winner, disputed, others, names, rounds, contextId, rigor, standings, close, tied, artifacts } = result;
   const heading = tied || (standings.length === 2 && close) ? "No clear winner" : `Best answer: ${names[winner]}`;
   return `<!doctype html>
 <html>
@@ -405,6 +445,7 @@ ${p(`${verdict(result)} ${agreement(result)}`, "dim")}
 ${warnings(result).map((line) => p(line, "warning")).join("")}
 ${scoreboard(result)}
 <div class="answer">${rendered(answer)}</div>
+${renderArtifactsHtml(artifacts)}
 ${unsure.length === 0 ? "" : `<h2>Check before you rely on it</h2><ul>${unsure.map((each) => `<li>${escape(each)}</li>`).join("")}</ul>`}
 ${
   disputed.length === 0
@@ -450,6 +491,9 @@ export const tribunalPage = (result: TribunalResult): string => {
     issues,
     humanEscalations,
     dissents,
+    swarm,
+    verification,
+    artifacts,
     metrics,
     rigor,
     absent,
@@ -512,7 +556,25 @@ ${
 }
 
 <h2>Final Synthesized Deliverable</h2>
+${
+  verification && verification.status !== "skipped"
+    ? `<p class="dim"><span class="pill ${verification.status === "verified" || verification.status === "repaired" ? "pill-ok" : "pill-warn"}">POST-SYNTHESIS ${escape(verification.status.toUpperCase())}</span> Audited by ${verification.reviewers} panelist(s) (${verification.approvals} immediate approval(s))${swarm ? ` · Swarm pre-scan: ${swarm.shardCount} shards, ${swarm.candidateCount} candidate(s)` : ""}.</p>`
+    : swarm
+      ? `<p class="dim"><span class="pill pill-ok">SWARM PRE-SCAN</span> ${swarm.shardCount} semantic shards · ${swarm.candidateCount} candidate(s).</p>`
+      : ""
+}
 <div class="answer">${rendered(answer)}</div>
+${
+  verification?.resolutions && verification.resolutions.length > 0
+    ? `<h2>Phase 6 Post-Synthesis Repairs</h2><div class="card"><ul>${verification.resolutions
+        .map(
+          (r) =>
+            `<li><span class="pill ${r.action === "fixed" ? "pill-ok" : "pill-warn"}">${escape(r.action.toUpperCase())}</span> <b>${escape(r.id)} (${escape(r.summary)}):</b> ${escape(r.explanation)}</li>`,
+        )
+        .join("")}</ul></div>`
+    : ""
+}
+${renderArtifactsHtml(artifacts)}
 
 ${
   rubricScores.length === 0

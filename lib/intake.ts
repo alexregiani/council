@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { extract } from "./extract.ts";
-import { parseRoleSpec } from "./presets.ts";
+import { parseAssignments, parseRoleSpec } from "./presets.ts";
 import { compileFile, type CompiledFile } from "./text.ts";
 import type { Criterion, Mode, RoleSpec } from "./types.ts";
 
@@ -23,6 +23,13 @@ const HEADING = /^##\s+What a good answer does\s*$/im;
 const sectionOf = (markdown: string, heading: RegExp): string =>
   (markdown.split(heading)[1]?.split(/^##\s/m)[0] ?? "").trim();
 
+const boolOf = (raw: string): boolean | undefined => {
+  const v = raw.split(/\s+/)[0]?.toLowerCase();
+  if (v === "true" || v === "yes" || v === "on") return true;
+  if (v === "false" || v === "no" || v === "off") return false;
+  return undefined;
+};
+
 export type ParsedCase = {
   title: string;
   criteria: Criterion[];
@@ -30,9 +37,12 @@ export type ParsedCase = {
   preset?: string;
   perspective?: string;
   customRoles: RoleSpec[];
+  assignments: Record<string, string>;
+  pinRoles?: boolean;
+  shard?: boolean;
 };
 
-/** The title, scoring criteria, and optional mode/preset/perspective/roles from case.md. */
+/** The title, scoring criteria, and optional mode/preset/perspective/roles/assignments/shard from case.md. */
 export const readCase = (markdown: string): ParsedCase => {
   const title = /^#\s+(.+)$/m.exec(markdown)?.[1].trim();
   if (title === undefined) throw new Error("case.md needs a title on its first line, such as: # Pricing for the new plan");
@@ -55,11 +65,18 @@ export const readCase = (markdown: string): ParsedCase => {
   const rolesSection = sectionOf(markdown, /^##\s+Roles\s*$/im);
   const customRoles = [...rolesSection.matchAll(/^[-*]\s+(.+)$/gm)].map((m, i) => parseRoleSpec(m[1].trim(), i));
 
-  return { title, criteria: [RIGHT, ...own], mode, preset, perspective, customRoles };
+  const assignSection = sectionOf(markdown, /^##\s+Assignments\s*$/im);
+  const assignLines = [...assignSection.matchAll(/^[-*]\s+(.+)$/gm)].map((m) => m[1].trim());
+  const assignments = assignLines.length > 0 ? parseAssignments(assignLines) : {};
+
+  const pinRoles = boolOf(sectionOf(markdown, /^##\s+Pin\s+Roles\s*$/im));
+  const shard = boolOf(sectionOf(markdown, /^##\s+Shard\s*$/im));
+
+  return { title, criteria: [RIGHT, ...own], mode, preset, perspective, customRoles, assignments, pinRoles, shard };
 };
 
 /** Every file in a folder, by its path from there. Hidden files stay out. */
-const filesIn = (folder: string): string[] =>
+export const dossierFilesIn = (folder: string): string[] =>
   !existsSync(folder)
     ? []
     : readdirSync(folder, { recursive: true, withFileTypes: true })
@@ -90,7 +107,7 @@ const skippedHiddenIn = (folder: string): string[] => {
 /** Changes when any file does. INDEX.md is left out, since it states the result. */
 export const fingerprint = (folder: string): string => {
   const hash = createHash("sha256");
-  for (const path of filesIn(folder).filter((name) => name !== "INDEX.md")) {
+  for (const path of dossierFilesIn(folder).filter((name) => name !== "INDEX.md")) {
     hash.update(path).update("\0").update(readFileSync(join(folder, path)));
   }
   return hash.digest("hex").slice(0, 8);
@@ -99,7 +116,7 @@ export const fingerprint = (folder: string): string => {
 /** Compile each readable text file in a built dossier separately for single-file quote verification. */
 export const compileDossierFiles = (folder: string): CompiledFile[] => {
   const compiled: CompiledFile[] = [];
-  for (const rel of filesIn(folder)) {
+  for (const rel of dossierFilesIn(folder)) {
     if (rel === "INDEX.md" || rel.startsWith("originals/")) continue;
     try {
       compiled.push(compileFile(rel, readFileSync(join(folder, rel), "utf8")));
@@ -122,7 +139,7 @@ export const buildDossier = async (caseDir: string, folder: string): Promise<{ c
   const sources = join(caseDir, "sources");
   const skippedHidden = skippedHiddenIn(sources);
   // Read first: a file that can't be read should not leave half a dossier behind.
-  const reads = await Promise.all(filesIn(sources).map(async (path) => ({ path, ...(await extract(join(sources, path))) })));
+  const reads = await Promise.all(dossierFilesIn(sources).map(async (path) => ({ path, ...(await extract(join(sources, path))) })));
 
   // The AIs only read. This keeps a slip by one of them from changing what the others see.
   const lock = (path: string) => chmodSync(path, 0o444);

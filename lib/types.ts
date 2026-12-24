@@ -5,6 +5,8 @@ export type Seat = {
   instance: string;
   model: string;
   options: Record<string, string>;
+  /** Optional pinned role key (e.g. "forensic", "liability") or inline RoleSpec in seats.json. */
+  role?: string | RoleSpec;
 };
 
 export type Criterion = { id: string; name: string; meaning: string };
@@ -14,6 +16,7 @@ export type Mode = "council" | "tribunal";
 
 /** Orthogonal specialist mandate assigned to a seat when using a preset or custom roles. */
 export type RoleSpec = {
+  key?: string;
   title: string;
   lens: string;
   falsificationMandate: string;
@@ -73,6 +76,19 @@ export type SeatRigorTelemetry = {
   alerts: number;
 };
 
+/** Deterministic check performed on exported deliverable artifacts (e.g., Dr=Cr journal balance, syntax, diff headers). */
+export type ArtifactCheck = {
+  kind: "journal_balance" | "code_syntax" | "patch_format" | "table_export" | "docx_export";
+  target: string;
+  passed: boolean;
+  detail: string;
+};
+
+export type ExportedArtifacts = {
+  files: { path: string; kind: "docx" | "xlsx" | "csv" | "patch" | "code" }[];
+  checks: ArtifactCheck[];
+};
+
 /** Everything a council or tribunal needs, fixed when it starts and kept as run.json. */
 export type Run = {
   id: string;
@@ -85,12 +101,16 @@ export type Run = {
   /** What answers are scored on. The first is always whether it is right. */
   criteria: Criterion[];
   web: boolean;
-  /** Default is classic `council`; `tribunal` runs blind discovery -> cross-exam -> rebuttal -> decoupled arbiter. */
+  /** Default is classic `council`; `tribunal` runs blind discovery -> cross-exam -> rebuttal -> arbiter -> verify. */
   mode?: Mode;
   preset?: string;
   perspective?: string;
   /** Optional orthogonal specialist role per seat id. */
   roles?: Record<string, RoleSpec>;
+  /** Explicit seat-to-role assignments (e.g., `{ gpt: "forensic", claude: "gaap" }`). */
+  assignments?: Record<string, string>;
+  /** Keep preset roles pinned in seat order instead of shuffling by `roleSeed`. */
+  pinRoles?: boolean;
   /** Optional decoupled judge seat for `tribunal` mode. */
   arbiter?: Seat;
   /** Optional backup seats used when `--failover` is active and a primary seat fails. */
@@ -100,6 +120,10 @@ export type Run = {
   quick?: boolean;
   /** Omit 4-axis Advocate rubricScores in Tribunal Phase 4 for oversized runs. */
   noRubric?: boolean;
+  /** Enable Sharded Swarm Pre-Scan (`0-shard-*`) before Tribunal Phase 1 on multi-section/large dossiers. */
+  shard?: boolean;
+  /** Skip Phase 5 post-synthesis verification (`5-verify`) in Tribunal mode. */
+  noVerify?: boolean;
   /** Private seeds (loaded from steps/state.json when running via CLI). */
   aliasSeed?: string;
   roleSeed?: string;
@@ -166,9 +190,10 @@ export type Result = {
   contextId: string;
   roles?: Record<string, RoleSpec>;
   rigor?: { alerts: RigorAlert[]; perSeat: Record<string, SeatRigorTelemetry> };
+  artifacts?: ExportedArtifacts;
 };
 
-// --- Tribunal (Adversarial Blackboard + Decoupled Arbiter) Mode Types ---
+// --- Tribunal (Adversarial Blackboard + Decoupled Arbiter + Post-Synthesis Verification) Mode Types ---
 
 export type Severity = "CRITICAL" | "MAJOR" | "MINOR";
 
@@ -182,6 +207,24 @@ export type RawFinding = {
   remedy: string;
   confidence: number;
   falsificationTest: string;
+};
+
+export type SwarmShardCandidate = {
+  swarmId: string;
+  shardLabel: string;
+  title: string;
+  severity: Severity;
+  anchor: string;
+  quote: string;
+  quoteMatch: QuoteMatch;
+  claim: string;
+  evidence: string;
+};
+
+export type SwarmPreScanSummary = {
+  shardCount: number;
+  candidateCount: number;
+  shards: { id: string; label: string; findings: number }[];
 };
 
 export type DiscoveryFiling = {
@@ -276,6 +319,34 @@ export type ArbiterFiling = {
   deliverableMarkdown: string;
 };
 
+export type SynthesisRegression = {
+  anchor: string;
+  defect: string;
+  fix: string;
+  fatal: boolean;
+};
+
+export type SynthesisVerifyFiling = {
+  verdict: "approved" | "needs_repair";
+  checkedSummary: string;
+  missingRulings: string[];
+  regressions: SynthesisRegression[];
+};
+
+export type SynthesisRepairFiling = {
+  resolutions: Record<string, { action: "fixed" | "rejected_false_alarm"; explanation: string }>;
+  deliverableMarkdown: string;
+};
+
+export type SynthesisVerification = {
+  status: "verified" | "repaired" | "skipped";
+  reviewers: number;
+  approvals: number;
+  missingRulingsReported: string[];
+  fatalRegressionsReported: (SynthesisRegression & { fromAlias: string })[];
+  resolutions?: { id: string; summary: string; action: "fixed" | "rejected_false_alarm"; explanation: string }[];
+};
+
 export type TribunalIssueStatus =
   | "CONSENSUS_VERIFIED"
   | "REFINED_CONSENSUS"
@@ -301,6 +372,8 @@ export type TribunalIssue = {
   initialRemedy: string;
   currentRemedy: string;
   remedyEditedInR3: boolean;
+  /** True when a 1-seat minority claim or challenge carries verified dossier proof against a majority stance. */
+  minorityProof: boolean;
   initialConfidence: number;
   currentConfidence: number;
   falsificationTest: string;
@@ -332,6 +405,9 @@ export type TribunalResult = {
   issues: TribunalIssue[];
   humanEscalations: HumanEscalation[];
   dissents: (MinorityDissent & { seat: string; alias: string })[];
+  swarm?: SwarmPreScanSummary;
+  verification?: SynthesisVerification;
+  artifacts?: ExportedArtifacts;
   metrics: {
     totalIssues: number;
     adoptedIssues: number;

@@ -147,6 +147,58 @@ export const rebuttalFlaw = (filing: RebuttalFiling): string | null => {
   return null;
 };
 
+/**
+ * Stance-agnostic Phase-5 post-synthesis verification gate.
+ */
+export const verifySynthesisFlaw = (
+  filing: {
+    verdict: "approved" | "needs_repair";
+    checkedSummary: string;
+    missingRulings: string[];
+    regressions: { anchor: string; defect: string; fix: string; fatal: boolean }[];
+  },
+  adoptedIds: Set<string>,
+): string | null => {
+  if (filing.checkedSummary.trim() === "") {
+    return "checkedSummary is empty; state what rulings, numbers, or clauses you verified against the deliverable.";
+  }
+  for (const id of filing.missingRulings) {
+    if (!adoptedIds.has(id)) {
+      return `missingRulings references "${id}", which is not an adopted or adopted_as_modified ruling.`;
+    }
+  }
+  for (const [idx, reg] of filing.regressions.entries()) {
+    if (reg.defect.trim() === "" || reg.fix.trim() === "") {
+      return `regressions[${idx}] has empty defect or fix.`;
+    }
+  }
+  const hasActionableDefect = filing.missingRulings.length > 0 || filing.regressions.some((r) => r.fatal);
+  if (filing.verdict === "needs_repair" && !hasActionableDefect) {
+    return 'verdict is "needs_repair" but neither missingRulings nor any fatal regression was listed.';
+  }
+  if (filing.verdict === "approved" && hasActionableDefect) {
+    return 'verdict is "approved" while missingRulings or fatal regressions were reported; use "needs_repair".';
+  }
+  return null;
+};
+
+export const repairSynthesisFlaw = (
+  filing: {
+    resolutions: Record<string, { action: "fixed" | "rejected_false_alarm"; explanation: string }>;
+    deliverableMarkdown: string;
+  },
+  defectIds: string[],
+): string | null => {
+  if (filing.deliverableMarkdown.trim() === "") return "deliverableMarkdown is empty.";
+  for (const id of defectIds) {
+    const res = filing.resolutions[id];
+    if (!res || res.explanation.trim() === "") {
+      return `resolutions.${id} is missing an explanation.`;
+    }
+  }
+  return null;
+};
+
 export const lintCrossExam = (
   seat: string,
   filing: CrossExamFiling,
@@ -313,6 +365,21 @@ export const computeTribunalConsensus = (issues: TribunalIssue[], totalPeersPerI
       iss.rebuttal !== undefined &&
       iss.rebuttal.positionDelta !== "conceded" &&
       iss.currentRemedy.trim() !== iss.initialRemedy.trim();
+
+    // Proof-Over-Plurality detector: flag 1-vs-majority disputes where the minority carries verified dossier proof
+    const authorHasExactQuote = iss.quote.trim() !== "" && iss.quoteMatch.kind === "exact";
+    const majorityOpposesAuthor =
+      counts.challenge + counts.oppose > counts.verify + counts.strengthen + counts.support &&
+      counts.challenge + counts.oppose >= 2;
+    const loneChallengerWithProof =
+      counts.challenge === 1 &&
+      counts.verify + counts.support >= 1 &&
+      iss.crossExaminations.some(
+        (c) => c.stance === "challenge" && c.confidence >= 80 && c.counterEvidence.trim().length > 0,
+      );
+    iss.minorityProof =
+      (majorityOpposesAuthor && (authorHasExactQuote || iss.currentConfidence >= 85)) ||
+      loneChallengerWithProof;
 
     if (iss.rebuttal?.positionDelta === "conceded") {
       iss.status =

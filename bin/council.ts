@@ -1,9 +1,10 @@
 // Puts a task to multiple AIs from different providers — either in classic peer-rated Council mode
-// (best answer wins) or Adversarial Blackboard Tribunal mode (orthogonal roles + decoupled arbiter).
+// (best answer wins) or Adversarial Blackboard Tribunal mode (orthogonal roles + arbiter + post-verify).
 //
 //   node bin/council.ts start <case> [--mode council|tribunal] [--preset lawyers|accountants|implementation|strategy|self-improve|custom]
-//                                    [--perspective "..."] [--role "Title::Lens::Mandate"] [--seats-file <path>] [--web] [--failover] [--quick] [--no-rubric]
-//   node bin/council.ts self-improve [--focus "..."] [--no-web] [--failover] [--dry-run] [--no-rubric]
+//                                    [--perspective "..."] [--role "Title::Lens::Mandate"] [--assign <seat>=<role>] [--pin-roles]
+//                                    [--arbiter <seatId>] [--seats-file <path>] [--shard] [--no-verify] [--web] [--failover] [--quick] [--no-rubric]
+//   node bin/council.ts self-improve [--focus "..."] [--no-web] [--failover] [--shard] [--dry-run] [--no-rubric]
 //   node bin/council.ts resume <case>
 //   node bin/council.ts presets
 //   node bin/council.ts install-global
@@ -11,10 +12,11 @@ import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, 
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { exportVerifiedArtifacts } from "../lib/artifacts.ts";
 import { deliver, failed } from "../lib/briefs.ts";
 import { hold } from "../lib/council.ts";
 import { buildDossier, readCase } from "../lib/intake.ts";
-import { parseRoleSpec, PRESETS, resolveRoles } from "../lib/presets.ts";
+import { parseAssignments, parseRoleSpec, PRESETS, resolveRoles } from "../lib/presets.ts";
 import { blackboardText, page, text, tribunalPage, tribunalText } from "../lib/report.ts";
 import { createCliTools, loadOrCreateState, validateRoster, writeAtomic } from "../lib/runner.ts";
 import { checkT3 } from "../lib/t3.ts";
@@ -34,7 +36,7 @@ const showPresets = (): void => {
     id: p.id,
     name: p.name,
     domain: p.domain,
-    roles: p.roles.map((r) => r.title),
+    roles: p.roles.map((r, idx) => ({ index: idx + 1, key: r.key ?? `role-${idx + 1}`, title: r.title })),
   }));
   console.log(JSON.stringify({ presets: out }, null, 2));
 };
@@ -87,11 +89,33 @@ type StartOpts = {
   preset?: string;
   perspective?: string;
   roles: string[];
+  assigns: string[];
+  pinRoles: boolean;
+  arbiterOverride?: string;
   seatsFile?: string;
+  shard: boolean;
+  noVerify: boolean;
   failover: boolean;
   quick: boolean;
   noRubric: boolean;
   verifyStaged?: string[];
+};
+
+const resolveArbiterOverride = (selector: string | undefined, config: SeatsConfig): Seat | undefined => {
+  if (!selector) return config.arbiter;
+  const all = [...config.seats, ...(config.fallbacks ?? []), ...(config.arbiter ? [config.arbiter] : [])];
+  const found =
+    all.find((s) => s.id === selector) ??
+    all.find((s) => s.model.toLowerCase() === selector.toLowerCase() || s.name.toLowerCase().includes(selector.toLowerCase()));
+  if (!found) {
+    throw new Error(
+      `Unknown --arbiter "${selector}". Available IDs: ${all.map((s) => s.id).join(", ")}.`,
+    );
+  }
+  const usedPanelOrFallbackIds = new Set([...config.seats, ...(config.fallbacks ?? [])].map((s) => s.id));
+  return usedPanelOrFallbackIds.has(found.id)
+    ? { ...found, id: `arbiter-${found.id}`, name: `${found.name} (Arbiter)` }
+    : found;
 };
 
 const start = async (name: string, opts: StartOpts): Promise<void> => {
@@ -102,8 +126,10 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   const { title, criteria } = parsed;
   const seatsPath = opts.seatsFile ? resolve(opts.seatsFile) : join(root, "seats.json");
   if (!existsSync(seatsPath)) throw new Error(`Seats config not found: ${seatsPath}`);
-  const config = JSON.parse(readFileSync(seatsPath, "utf8")) as SeatsConfig;
-  const { seats, arbiter, fallbacks } = config;
+  const rawConfig = JSON.parse(readFileSync(seatsPath, "utf8")) as SeatsConfig;
+  const arbiter = resolveArbiterOverride(opts.arbiterOverride, rawConfig);
+  const config: SeatsConfig = { ...rawConfig, arbiter };
+  const { seats, fallbacks } = config;
   const rosterCheck = validateRoster(config);
   await checkT3(root);
 
@@ -116,6 +142,10 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   const perspective = opts.perspective ?? parsed.perspective;
   const cliRoles = opts.roles.map((raw, i) => parseRoleSpec(raw, i));
   const customRoles = cliRoles.length > 0 ? cliRoles : parsed.customRoles;
+  const cliAssignments = opts.assigns.length > 0 ? parseAssignments(opts.assigns) : {};
+  const assignments = { ...parsed.assignments, ...cliAssignments };
+  const pinRoles = opts.pinRoles || parsed.pinRoles === true;
+  const shard = opts.shard || parsed.shard === true;
 
   const now = new Date();
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
@@ -136,6 +166,8 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   const roles = resolveRoles(seats, {
     preset,
     customRoles,
+    assignments,
+    pinRoles,
     force: mode === "tribunal",
     roleSeed: state.roleSeed,
   });
@@ -153,16 +185,20 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
     ...(preset ? { preset } : {}),
     ...(perspective ? { perspective } : {}),
     ...(roles ? { roles } : {}),
+    ...(Object.keys(assignments).length > 0 ? { assignments } : {}),
+    ...(pinRoles ? { pinRoles: true } : {}),
     ...(mode === "tribunal" && arbiter ? { arbiter } : {}),
     ...(opts.failover && fallbacks ? { fallbacks, failover: true } : {}),
     ...(opts.quick ? { quick: true } : {}),
     ...(opts.noRubric ? { noRubric: true } : {}),
+    ...(shard ? { shard: true } : {}),
+    ...(opts.noVerify ? { noVerify: true } : {}),
   };
   writeAtomic(join(dir, "run.json"), JSON.stringify(run, null, 2));
   console.log(`"${title}" goes to ${seats.map((seat) => seat.name).join(", ")}.`);
   if (mode === "tribunal") {
     console.log(
-      `Mode: adversarial tribunal (${preset ?? "custom"} roles, arbiter: ${arbiter?.name ?? seats[0].name}).`,
+      `Mode: adversarial tribunal (${preset ?? "custom"} roles, arbiter: ${arbiter?.name ?? seats[0].name}${shard ? ", sharded swarm pre-scan on" : ""}).`,
     );
   } else {
     console.log(`They score each other on: ${criteria.map((each) => each.name).join(", ")}.`);
@@ -199,19 +235,35 @@ const carryOut = async (run: Run): Promise<void> => {
   try {
     if (mode === "tribunal") {
       const result = await holdTribunal(run, tools);
+      result.artifacts = exportVerifiedArtifacts(dir, title, result.answer);
       writeAtomic(join(dir, "result.json"), JSON.stringify(result, null, 2));
       writeAtomic(join(dir, "blackboard.md"), blackboardText(result));
       writeAtomic(join(dir, "result.md"), tribunalText(result));
       writeAtomic(join(dir, "answer.md"), `${result.answer.trim()}\n`);
       writeAtomic(join(dir, "result.html"), tribunalPage(result));
-      console.log(`\n${deliver(title, dir, "tribunal")}`);
+      console.log(
+        `\n${deliver(
+          title,
+          dir,
+          "tribunal",
+          result.artifacts.files.map((f) => f.path.replace(/^deliverables\//, "")),
+        )}`,
+      );
     } else {
       const result = await hold(run, tools);
+      result.artifacts = exportVerifiedArtifacts(dir, title, result.answer);
       writeAtomic(join(dir, "result.json"), JSON.stringify(result, null, 2));
       writeAtomic(join(dir, "result.md"), text(result));
       writeAtomic(join(dir, "answer.md"), `${result.answer.trim()}\n`);
       writeAtomic(join(dir, "result.html"), page(result));
-      console.log(`\n${deliver(title, dir, "council")}`);
+      console.log(
+        `\n${deliver(
+          title,
+          dir,
+          "council",
+          result.artifacts.files.map((f) => f.path.replace(/^deliverables\//, "")),
+        )}`,
+      );
     }
   } catch (error) {
     throw new Error(`\n${failed(title, (error as Error).message, `node bin/council.ts resume ${run.id.split("/")[0]}`)}`);
@@ -238,12 +290,14 @@ const selfImprove = async ({
   focus = "",
   web = true,
   failover = false,
+  shard = false,
   dryRun = false,
   noRubric = false,
 }: {
   focus?: string;
   web?: boolean;
   failover?: boolean;
+  shard?: boolean;
   dryRun?: boolean;
   noRubric?: boolean;
 }): Promise<void> => {
@@ -307,7 +361,8 @@ ${focusSection}
           copiedSources: copied,
           web,
           failover,
-          nextCommand: `node bin/council.ts start ${caseName} --mode tribunal --preset self-improve${web ? " --web" : ""}${failover ? " --failover" : ""}`,
+          shard,
+          nextCommand: `node bin/council.ts start ${caseName} --mode tribunal --preset self-improve${web ? " --web" : ""}${failover ? " --failover" : ""}${shard ? " --shard" : ""}`,
         },
         null,
         2,
@@ -321,6 +376,10 @@ ${focusSection}
     failover,
     quick: false,
     noRubric,
+    shard,
+    noVerify: false,
+    pinRoles: false,
+    assigns: [],
     mode: "tribunal",
     preset: "self-improve",
     roles: [],
@@ -338,12 +397,17 @@ const main = async (): Promise<void> => {
       "dry-run": { type: "boolean", default: false },
       quick: { type: "boolean", default: false },
       "no-rubric": { type: "boolean", default: false },
+      shard: { type: "boolean", default: false },
+      "no-verify": { type: "boolean", default: false },
+      "pin-roles": { type: "boolean", default: false },
       mode: { type: "string" },
       preset: { type: "string" },
       perspective: { type: "string" },
+      arbiter: { type: "string" },
       focus: { type: "string" },
       "seats-file": { type: "string" },
       role: { type: "string", multiple: true, default: [] },
+      assign: { type: "string", multiple: true, default: [] },
     },
   });
   const [command, name] = positionals;
@@ -354,6 +418,7 @@ const main = async (): Promise<void> => {
       focus: values.focus ?? "",
       web: !values["no-web"],
       failover: values.failover,
+      shard: values.shard,
       dryRun: values["dry-run"],
       noRubric: values["no-rubric"],
     });
@@ -364,16 +429,21 @@ const main = async (): Promise<void> => {
       failover: values.failover,
       quick: values.quick,
       noRubric: values["no-rubric"],
+      shard: values.shard,
+      noVerify: values["no-verify"],
+      pinRoles: values["pin-roles"],
+      arbiterOverride: values.arbiter,
       mode: values.mode,
       preset: values.preset,
       perspective: values.perspective,
       seatsFile: values["seats-file"],
       roles: values.role,
+      assigns: values.assign,
     });
   }
   if (name !== undefined && command === "resume") return resume(name);
   throw new Error(
-    "Usage: node bin/council.ts start <case> [--mode council|tribunal] [--preset lawyers|accountants|implementation|strategy|self-improve|custom] [--perspective \"...\"] [--role \"Title::Lens::Mandate\"] [--web] [--failover] [--quick] [--no-rubric], or: self-improve [--focus \"...\"] [--no-web] [--failover], resume <case>, presets, install-global",
+    "Usage: node bin/council.ts start <case> [--mode council|tribunal] [--preset lawyers|accountants|implementation|strategy|self-improve|custom] [--perspective \"...\"] [--role \"Title::Lens::Mandate\"] [--assign <seat>=<role>] [--pin-roles] [--arbiter <seatId>] [--seats-file <path>] [--shard] [--no-verify] [--web] [--failover] [--quick] [--no-rubric], or: self-improve [--focus \"...\"] [--no-web] [--failover] [--shard], resume <case>, presets, install-global",
   );
 };
 

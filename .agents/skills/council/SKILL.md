@@ -23,11 +23,13 @@ If the user invoked `$council` / `/council` without explicitly specifying mode, 
    - `General / No preset (or custom roles)` — Classic Council default or ask for custom roles
 3. **Options** *(multi-select)*:
    - `Quota failover (Recommended)` — `--failover`
+   - `Sharded Swarm Pre-Scan (for large contracts/workbooks/repos)` — `--shard`
    - `Web search` — `--web`
    - `Quick early exit (Classic mode only)` — `--quick`
    - `Skip 4-axis rubric (Tribunal mode only)` — `--no-rubric`
-4. **Model Roster** *(ask only if the user hasn't mentioned models)*:
-   - `Default: GPT-6.3 + CL Personal + Gemini (Recommended)` — uses default `seats.json`
+4. **Model Roster & Who Does What** *(ask only if the user hasn't mentioned models/assignments)*:
+   - `Default: GPT-6.3 + CL Personal + Gemini, randomized roles (Recommended)` — uses default `seats.json`
+   - `Pin specific AI to specific role / Judge` — ask who takes which role (pass `--assign <seatId>=<roleKey>` and/or `--arbiter <seatId>`)
    - `Single provider / 3 different models` — ask which provider, write a temp `cases/<name>/seats.json`, pass `--seats-file`
    - `Same model ×3` — ask which model, write a temp `cases/<name>/seats.json`, pass `--seats-file`
    - `Custom cross-provider mix` — ask which models, write a temp `cases/<name>/seats.json`, pass `--seats-file`
@@ -85,13 +87,16 @@ node bin/council.ts start <short-name> --mode tribunal --preset lawyers --failov
 ```
 
 Useful flags:
-- `--mode tribunal` — Use 4-phase Adversarial Blackboard + Decoupled Arbiter synthesis.
-- `--preset lawyers|accountants|implementation|strategy|self-improve|custom` — Assign orthogonal specialist lenses.
+- `--mode tribunal` — Use 5-phase Adversarial Blackboard + Proof-Over-Plurality Arbiter + Post-Synthesis Verification (`5-verify`).
+- `--preset lawyers|accountants|implementation|strategy|self-improve|custom` — Assign orthogonal specialist lenses (`node bin/council.ts presets` lists role keys).
+- `--assign <seatId>=<roleKey>` — Explicitly assign which AI plays which specialist role (e.g. `--assign gpt=forensic --assign claude=gaap --assign gemini=cfo`), or `--pin-roles` to pin preset roles in `seats.json` order.
+- `--arbiter <seatId>` — Choose which AI acts as the Decoupled Arbiter (e.g. `--arbiter claude`).
+- `--shard` — Run a Sharded Swarm Pre-Scan (`0-shard-*`) across semantic sections/sheets/files in ephemeral worker threads before Phase 1 on large dossiers.
 - `--perspective "..."` — Lock stakeholder perspective.
 - `--role "Title::Lens::Mandate"` — Repeatable bespoke role definitions for any domain.
 - `--failover` — Automatically swap in backup providers from `seats.json` if a primary seat or Arbiter fails.
-- `--quick` — (Classic `council` mode) Opt-in early stop after Round 2 only when all 6 strict consensus floors pass (`agreed`, not close, leader `>= 85`, all `right >= 8`, 0 problems, 0 unsure).
-- `--no-rubric` — (Tribunal mode) Omit the 4-axis Advocate rubric scores on oversized runs.
+- `--quick` — (Classic `council` mode) Opt-in early stop after Round 2 only when all 6 strict consensus floors pass.
+- `--no-rubric` / `--no-verify` — (Tribunal mode) Omit the 4-axis rubric or skip Phase 5 post-synthesis check on oversized budget runs.
 - `--web` — Allow web search when current external facts are required.
 
 Tell the user which mode and seats started, about how long it takes, and that they can watch the live threads in T3 Code. End your turn and wait for completion wakeup; its last lines tell you how to publish `result.html` via `html_preview` -> `html_render`.

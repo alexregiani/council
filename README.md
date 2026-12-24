@@ -41,10 +41,12 @@ Best for decisions, plans, writing, or open-ended problems:
 
 ### 2. Adversarial Tribunal (`--mode tribunal` — Orthogonal Specialists + Blackboard Synthesis)
 Best for **3 lawyers revising a contract**, **3 accountants auditing numbers**, **3 engineers red-teaming an implementation**, or **any custom specialist panel** where combining the best surviving fixes beats picking one draft:
-1. **Blind discovery under orthogonal roles:** Built-in presets (`lawyers`, `accountants`, `implementation`, `strategy`) or custom `--role "Title::Lens::Mandate"` seats so panelists hunt genuinely distinct risks instead of overlapping.
-2. **Anonymized forced-falsification cross-examination:** Every peer claim is cross-examined as `challenge`, `strengthen`, or `verify` (with mandatory falsification retry gate + anti-sycophancy linter) plus a **second-order conflict hunt**.
-3. **Evidence-gated rebuttal:** Authors must lock `maintained`, `refined`, or `conceded` with concrete proof (penalizing premature capitulation and dogmatic stonewalling), vote on contested issues, and file non-negotiable dissents.
-4. **Decoupled Arbiter + Human Escalation Cards:** An isolated 4th judge model grades each Advocate on a **4-axis Epistemic Rigor Rubric (1–5)**, adjudicates every Blackboard issue, synthesizes one ready-to-use final deliverable (`answer.md`), and surfaces side-by-side **Option A vs. Option B Human Decision Escalation Cards** for genuine value trade-offs.
+0. **Optional Sharded Swarm Pre-Scan (`--shard`):** Splits huge contracts, multi-sheet workbooks, or multi-file codebases along semantic boundaries into ephemeral worker threads first, preventing "lost-in-the-middle" blind spots.
+1. **Blind discovery under orthogonal roles (up to 12 findings/seat):** Built-in presets (`lawyers`, `accountants`, `implementation`, `strategy`) or custom `--role` seats — with optional `--assign gpt=forensic --assign claude=gaap` or `--pin-roles` to match specific models to specific strengths.
+2. **Anonymized grounded cross-examination:** Every peer claim is cross-examined as `challenge`, `strengthen`, or `verify` (requiring dossier proof for every stance) plus a **second-order conflict hunt**.
+3. **Selective evidence-gated rebuttal:** Authors defend, refine, or concede contested claims with concrete proof, vote on Round-2 conflicts, and file non-negotiable dissents.
+4. **Proof-Over-Plurality Decoupled Arbiter + Human Escalation Cards:** An isolated 4th judge model enforces **Proof-Over-Plurality** (an unrefuted 1-seat calculation or clause proof overrides a 2-seat majority opinion), grades a **4-axis Epistemic Rigor Rubric (1–5)**, synthesizes one deliverable, and surfaces **Option A vs. Option B Human Decision Cards**.
+5. **Post-Synthesis Verification (`5-verify` / `6-repair`) + Verified Office/Code Exports:** Panelists audit the final synthesis so zero adopted rulings are dropped or broken, and Council automatically exports **`deliverables/deliverable.docx`**, **`deliverables/tables.xlsx`**, **`.csv`**, and **`changes.patch`** with deterministic **Debit = Credit journal balance** and **code syntax** checks.
 
 ## Use It in T3 Code
 

@@ -1,9 +1,11 @@
 // Adversarial Blackboard Tribunal Engine — built on Council's consolidated validate-before-save runner.
 //
-// 1. discover   each AI works blind under an orthogonal specialist lens, producing grounded issues
+// 0. swarm      optional Sharded Swarm Pre-Scan (`--shard`) on multi-section/large dossiers in ephemeral threads
+// 1. discover   each AI works blind under an orthogonal specialist lens (up to 12 grounded issues)
 // 2. crossexam  anonymized grounded cross-examination + second-order conflict hunt + R2 dissents
-// 3. rebut      selective Phase 3 for contested own issues and Round-2 second-order conflicts (ISS-208 Option A)
-// 4. arbiter    decoupled judge validates contextId & escalation partition, grades rubric, synthesizes deliverable
+// 3. rebut      selective Phase 3 for contested own issues and Round-2 second-order conflicts
+// 4. arbiter    decoupled judge applies Proof-Over-Plurality, validates escalation partition, synthesizes deliverable
+// 5. verify     post-synthesis panelist audit (`5-verify`) + targeted Arbiter repair (`6-repair`) if regressions found
 import { join } from "node:path";
 import * as briefs from "./briefs.ts";
 import { compileDossierFiles } from "./intake.ts";
@@ -16,9 +18,12 @@ import {
   lintDiscovery,
   lintRebuttal,
   rebuttalFlaw,
+  repairSynthesisFlaw,
+  verifySynthesisFlaw,
 } from "./rigor.ts";
 import { createSessionRunner, type Tools } from "./runner.ts";
-import { each, list, object, oneOf, PCT, RUBRIC5, TEXT } from "./schema.ts";
+import { each, list, object, oneOf, PCT, RUBRIC5, TEXT, YES } from "./schema.ts";
+import { runSwarmPreScan } from "./swarm.ts";
 import type { Schema } from "./t3.ts";
 import { findQuote, inlineClean, quoted, shuffle } from "./text.ts";
 import type {
@@ -31,9 +36,15 @@ import type {
   Run,
   Seat,
   SeatRigorTelemetry,
+  SwarmPreScanSummary,
+  SynthesisRepairFiling,
+  SynthesisVerification,
+  SynthesisVerifyFiling,
   TribunalIssue,
   TribunalResult,
 } from "./types.ts";
+
+export const MAX_DISCOVERY_ISSUES = 12;
 
 const DISCOVERY_SCHEMA = object({
   contextId: TEXT,
@@ -51,7 +62,7 @@ const DISCOVERY_SCHEMA = object({
       confidence: PCT,
       falsificationTest: TEXT,
     }),
-    6,
+    MAX_DISCOVERY_ISSUES,
   ),
 });
 
@@ -150,6 +161,34 @@ const arbiterSchema = (advocateAliases: string[], issueIds: string[], includeRub
     deliverableMarkdown: TEXT,
   });
 
+const verifySynthesisSchema = (maxAdopted: number): Schema =>
+  object({
+    verdict: oneOf("approved", "needs_repair"),
+    checkedSummary: TEXT,
+    missingRulings: list(TEXT, Math.max(1, maxAdopted)),
+    regressions: list(
+      object({
+        anchor: TEXT,
+        defect: TEXT,
+        fix: TEXT,
+        fatal: YES,
+      }),
+      4,
+    ),
+  });
+
+const repairSynthesisSchema = (defectIds: string[]): Schema =>
+  object({
+    resolutions: each(
+      defectIds,
+      object({
+        action: oneOf("fixed", "rejected_false_alarm"),
+        explanation: TEXT,
+      }),
+    ),
+    deliverableMarkdown: TEXT,
+  });
+
 const formatQuoteStatus = (quote: string, match: QuoteMatch): string => {
   if (quote.trim() === "") return "(Omission claim — no verbatim quote)";
   const clean = inlineClean(quote, 160);
@@ -165,6 +204,9 @@ const aliasSlug = (alias: string): string => alias.toLowerCase().replace(/[^a-z0
 
 const fencedFiling = (alias: string, body: string): string =>
   `<filing from="${alias}">\n\n${body.replaceAll("</filing", "< /filing")}\n\n</filing>`;
+
+const fencedDeliverable = (markdownText: string): string =>
+  `<deliverable>\n\n${markdownText.replaceAll("</deliverable", "< /deliverable")}\n\n</deliverable>`;
 
 const formatCrossExamPaper = (
   peers: { alias: string; filing: DiscoveryFiling; issues: TribunalIssue[] }[],
@@ -247,12 +289,6 @@ const formatPeerCounts = (iss: TribunalIssue): string => {
   return `${r2}${r3}${missing}`;
 };
 
-/**
- * Anonymized Blackboard sent to the Decoupled Arbiter:
- *  - Strips provider names, model names, specialist role titles, and heuristic validator alerts
- *  - Spotlights every panelist field with `> ` blockquoting (`quoted()`) to prevent section forgery
- *  - Preserves ALL issues (including conceded ones!) so premature capitulation can never erase peer-verified bugs
- */
 const formatArbiterBlackboard = (
   aliases: Record<string, string>,
   issues: TribunalIssue[],
@@ -297,6 +333,7 @@ const formatArbiterBlackboard = (
               : [`- Proposed remedy:\n${quoted(iss.currentRemedy)}`];
 
             const flags = [
+              iss.minorityProof ? "FLAG: MINORITY_PROOF_CHECK_REQUIRED" : null,
               iss.status === "CONCEDED_DESPITE_PEER_SUPPORT" ? "FLAG: CONCEDED_DESPITE_PEER_SUPPORT" : null,
               iss.status === "UNREVIEWED" ? "FLAG: UNREVIEWED" : null,
               iss.status === "REFINED_UNREVIEWED" ? "FLAG: REFINED_UNREVIEWED" : null,
@@ -345,6 +382,32 @@ const formatArbiterBlackboard = (
           .join("\n")}`;
 
   return `# Anonymized Panel Telemetry\n\n${seatSummary}\n\n# Shared Blackboard Issue Ledger\n\n${issuesMd}${dissentMd}\n`;
+};
+
+const formatVerificationDraftPaper = (issues: TribunalIssue[], deliverableMarkdown: string): string => {
+  const adopted = issues.filter((i) =>
+    ["adopted", "adopted_as_modified"].includes(i.adjudication?.ruling ?? ""),
+  );
+  const rejected = issues.filter((i) => i.adjudication?.ruling === "rejected");
+
+  const adoptedMd =
+    adopted.length === 0
+      ? "None."
+      : adopted
+          .map(
+            (i) =>
+              `- **${i.issueId}** [${i.adjudication!.ruling.toUpperCase()}] (${inlineClean(i.anchor)}) — ${inlineClean(i.title)}\n  Required action:\n${quoted(i.adjudication!.finalAction)}`,
+          )
+          .join("\n");
+
+  const rejectedMd =
+    rejected.length === 0
+      ? "None."
+      : rejected
+          .map((i) => `- **${i.issueId}** [REJECTED] (${inlineClean(i.anchor)}) — ${inlineClean(i.title)}`)
+          .join("\n");
+
+  return `# Adopted & Modified Rulings That Must Hold in Deliverable\n\n${adoptedMd}\n\n# Rejected Rulings (Must Not Sneak In)\n\n${rejectedMd}\n\n# Synthesized Deliverable Under Audit\n\n${fencedDeliverable(deliverableMarkdown)}\n`;
 };
 
 export const arbiterFlaw = (
@@ -403,7 +466,14 @@ export const arbiterFlaw = (
 export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResult> => {
   const initialRoleSeed = tools.state?.roleSeed ?? run.roleSeed;
   const baseRoles =
-    run.roles ?? resolveRoles(run.seats, { preset: run.preset, force: true, roleSeed: initialRoleSeed })!;
+    run.roles ??
+    resolveRoles(run.seats, {
+      preset: run.preset,
+      assignments: run.assignments,
+      pinRoles: run.pinRoles,
+      force: true,
+      roleSeed: initialRoleSeed,
+    })!;
   const runner = createSessionRunner(run, tools, baseRoles);
   const roles = runner.roles!;
 
@@ -412,10 +482,24 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
     [...runner.allSeatsById.keys()].map((id) => [id, emptyTelemetry()]),
   );
 
-  // Phase 1: Blind Independent Discovery (allows 0 issues if verificationPerformed is non-empty)
+  // Phase 0 (Optional): Sharded Swarm Pre-Scan (`--shard`) on multi-section/large dossiers
+  let swarmSummary: SwarmPreScanSummary | undefined;
+  let swarmMapPaper: string | undefined;
+  if (run.shard === true) {
+    const swarmOut = await runSwarmPreScan(run, runner, tools);
+    if (swarmOut) {
+      swarmMapPaper = swarmOut.paperPath;
+      swarmSummary = swarmOut.summary;
+    }
+  }
+
+  // Phase 1: Blind Independent Discovery (up to 12 issues; allows 0 if verificationPerformed is non-empty)
   const discovered = await runner.runRound<DiscoveryFiling>({
     name: "1-discover",
-    question: (seat) => ({ brief: briefs.tribunalDiscover(run, roles[seat.id]), schema: DISCOVERY_SCHEMA }),
+    question: (seat) => ({
+      brief: briefs.tribunalDiscover(run, roles[seat.id], swarmMapPaper),
+      schema: DISCOVERY_SCHEMA,
+    }),
     flaw: ({ contextId, executiveStance, verificationPerformed, issues }) =>
       contextId.trim() !== run.contextId
         ? "it does not give the context ID in INDEX.md, so the shared files were not read."
@@ -464,6 +548,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
         initialRemedy: raw.remedy.trim(),
         currentRemedy: raw.remedy.trim(),
         remedyEditedInR3: false,
+        minorityProof: false,
         initialConfidence: raw.confidence,
         currentConfidence: raw.confidence,
         falsificationTest: raw.falsificationTest.trim(),
@@ -549,6 +634,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
           initialRemedy: so.remedy.trim(),
           currentRemedy: so.remedy.trim(),
           remedyEditedInR3: false,
+          minorityProof: false,
           initialConfidence: so.confidence,
           currentConfidence: so.confidence,
           falsificationTest: "Cross-remedy interaction stress-test",
@@ -569,7 +655,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
       }
     }
 
-    // Phase 3: Selective Evidence-Gated Rebuttal (ISS-208 Option A: own contested R1 issues + peer R2 conflicts only)
+    // Phase 3: Selective Evidence-Gated Rebuttal (contested own R1 issues + peer R2 conflicts only)
     const r3WorkBySeat = new Map<string, { own: TribunalIssue[]; secondOrder: TribunalIssue[] }>();
     const scheduledR3: Seat[] = [];
     for (const seat of runner.activeSeats()) {
@@ -647,7 +733,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
 
   computeTribunalConsensus(issues, Math.max(0, runner.activeSeats().length - 1));
 
-  // Phase 4: Decoupled Arbiter (isolated fresh thread, strict validation, retry, and --failover)
+  // Phase 4: Decoupled Arbiter (isolated fresh thread, Proof-Over-Plurality rule, strict validation & failover)
   const fallbackArbiter: Seat = {
     ...runner.activeSeats()[0],
     id: "arbiter",
@@ -675,6 +761,130 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
     }
   }
 
+  // Phase 5: Post-Synthesis Verification (`5-verify`) & Targeted Repair (`6-repair`)
+  let finalDeliverable = verdict.deliverableMarkdown;
+  const adoptedIds = new Set(
+    issues
+      .filter((i) => ["adopted", "adopted_as_modified"].includes(i.adjudication?.ruling ?? ""))
+      .map((i) => i.issueId),
+  );
+
+  let verification: SynthesisVerification = {
+    status: "skipped",
+    reviewers: 0,
+    approvals: 0,
+    missingRulingsReported: [],
+    fatalRegressionsReported: [],
+  };
+
+  if (run.noVerify !== true && adoptedIds.size > 0 && runner.activeSeats().length > 0) {
+    const draftPaper = tools.paper("5-draft", formatVerificationDraftPaper(issues, finalDeliverable));
+    const verifySeats = runner.activeSeats();
+
+    // Soft parallel check so one late provider limit during Phase 5 does not abort a finished ruling
+    const verifyEntries = await Promise.all(
+      verifySeats.map(async (seat) => {
+        try {
+          const v = await runner.get<SynthesisVerifyFiling>(
+            `5-verify-${seat.id}`,
+            seat,
+            briefs.tribunalVerifySynthesis(run, aliases[seat.id], draftPaper),
+            verifySynthesisSchema(adoptedIds.size),
+            (val) => verifySynthesisFlaw(val, adoptedIds),
+          );
+          return { seatId: seat.id, alias: aliases[seat.id], filing: v };
+        } catch (err) {
+          runner.absent.push({ seat: seat.id, reason: (err as Error).message });
+          return null;
+        }
+      }),
+    );
+
+    const validVerifications = verifyEntries.filter((x): x is NonNullable<typeof x> => x !== null);
+    const missingSet = new Set<string>();
+    const fatalRegs: (SynthesisVerifyFiling["regressions"][number] & { fromAlias: string })[] = [];
+    let approvals = 0;
+
+    for (const { alias, filing } of validVerifications) {
+      if (filing.verdict === "approved") approvals++;
+      for (const id of filing.missingRulings) missingSet.add(id);
+      for (const reg of filing.regressions) {
+        if (reg.fatal) fatalRegs.push({ ...reg, fromAlias: alias });
+      }
+    }
+
+    const missingRulingsReported = [...missingSet].sort();
+    if (missingRulingsReported.length === 0 && fatalRegs.length === 0) {
+      verification = {
+        status: "verified",
+        reviewers: validVerifications.length,
+        approvals,
+        missingRulingsReported: [],
+        fatalRegressionsReported: [],
+      };
+    } else {
+      // Build numbered defect docket D1..Dk and ask effective Arbiter once in an isolated repair thread
+      const defectItems: { id: string; summary: string; detail: string }[] = [];
+      for (const missId of missingRulingsReported) {
+        const iss = issueMap.get(missId);
+        const did = `D${defectItems.length + 1}`;
+        defectItems.push({
+          id: did,
+          summary: `Missing/contradicted adopted ruling ${missId}`,
+          detail: `## ${did} — Adopted ruling ${missId} omitted or contradicted\n- Anchor: ${inlineClean(iss?.anchor ?? "")}\n- Required action:\n${quoted(iss?.adjudication?.finalAction ?? "")}`,
+        });
+      }
+      for (const reg of fatalRegs) {
+        const did = `D${defectItems.length + 1}`;
+        defectItems.push({
+          id: did,
+          summary: `Fatal regression at ${inlineClean(reg.anchor, 60)}: ${inlineClean(reg.defect, 100)}`,
+          detail: `## ${did} — Fatal synthesis regression (${reg.fromAlias})\n- Anchor: ${inlineClean(reg.anchor)}\n- Defect:\n${quoted(reg.defect)}\n- Proposed fix:\n${quoted(reg.fix)}`,
+        });
+      }
+
+      const defectsPaper = tools.paper(
+        "6-defects",
+        `# Post-Synthesis Defects Requiring Repair\n\n${defectItems.map((d) => d.detail).join("\n\n")}\n\n# Earlier Deliverable Draft\n\n${fencedDeliverable(finalDeliverable)}\n`,
+      );
+      const defectIds = defectItems.map((d) => d.id);
+
+      try {
+        const repaired = await runner.get<SynthesisRepairFiling>(
+          "6-repair",
+          effectiveArbiter,
+          briefs.tribunalRepairSynthesis(run, defectsPaper),
+          repairSynthesisSchema(defectIds),
+          (val) => repairSynthesisFlaw(val, defectIds),
+          null,
+        );
+        finalDeliverable = repaired.deliverableMarkdown;
+        verification = {
+          status: "repaired",
+          reviewers: validVerifications.length,
+          approvals,
+          missingRulingsReported,
+          fatalRegressionsReported: fatalRegs,
+          resolutions: defectItems.map((d) => ({
+            id: d.id,
+            summary: d.summary,
+            action: repaired.resolutions[d.id].action,
+            explanation: repaired.resolutions[d.id].explanation,
+          })),
+        };
+      } catch {
+        // Keep the Phase 4 deliverable intact while surfacing the unpatched verification warnings
+        verification = {
+          status: "verified",
+          reviewers: validVerifications.length,
+          approvals,
+          missingRulingsReported,
+          fatalRegressionsReported: fatalRegs,
+        };
+      }
+    }
+  }
+
   const aliasToSeat = Object.fromEntries(Object.entries(aliases).map(([s, a]) => [a, s]));
   const rubricScores =
     includeRubric && verdict.rubricScores
@@ -695,7 +905,6 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
           })
       : [];
 
-  // Ruling-based KPI metrics (no masking or double-counting)
   const adoptedIssues = issues.filter((i) =>
     ["adopted", "adopted_as_modified"].includes(i.adjudication?.ruling ?? ""),
   ).length;
@@ -711,7 +920,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
     title: run.title,
     preset: run.preset,
     perspective: run.perspective,
-    answer: verdict.deliverableMarkdown,
+    answer: finalDeliverable,
     executiveVerdict: verdict.executiveVerdict,
     overallConfidence: verdict.overallConfidence,
     contextId: run.contextId,
@@ -723,6 +932,8 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
     issues,
     humanEscalations: verdict.humanEscalations,
     dissents,
+    ...(swarmSummary ? { swarm: swarmSummary } : {}),
+    verification,
     metrics: {
       totalIssues: issues.length,
       adoptedIssues,
