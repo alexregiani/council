@@ -196,6 +196,7 @@ export const createCliTools = ({
         status: "ok",
         brief,
         outputChars: serialized.length,
+        outputBytes: Buffer.byteLength(serialized, "utf8"),
         threadId: submission.thread,
         threadMeta: submission.threadMeta,
       });
@@ -241,13 +242,20 @@ export const createCliTools = ({
     const began = Date.now();
     let attempts = 1;
     let lastThreadId = thread;
+    let retryBriefUsed: string | undefined;
+    let firstOutChars = 0;
+    let firstOutBytes = 0;
+    let secondOutChars = 0;
+    let secondOutBytes = 0;
     try {
       const first = await askT3<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread);
       lastThreadId = first.thread;
+      const firstSerialized = JSON.stringify(first.value ?? "");
+      firstOutChars = firstSerialized.length;
+      firstOutBytes = Buffer.byteLength(firstSerialized, "utf8");
       const problem = flaw(first.value);
       if (problem === null) {
         const ended = Date.now();
-        const serialized = JSON.stringify(first.value ?? "");
         telemetry.record({
           step,
           seat,
@@ -258,7 +266,8 @@ export const createCliTools = ({
           validationRetries: 0,
           status: "ok",
           brief,
-          outputChars: serialized.length,
+          outputChars: firstOutChars,
+          outputBytes: firstOutBytes,
           threadId: first.thread,
           threadMeta: first.threadMeta,
         });
@@ -268,23 +277,25 @@ export const createCliTools = ({
       }
       note(`${step} rejected (${problem}); retrying once`);
       attempts = 2;
-      const retryBrief = briefs.again(problem);
+      retryBriefUsed = briefs.again(problem);
       const second = await askT3<A>(
         root,
         `${seat.name} · ${title}`,
         seat,
-        retryBrief,
+        retryBriefUsed,
         schema,
         first.thread,
       );
       lastThreadId = second.thread;
+      const secondSerialized = JSON.stringify(second.value ?? "");
+      secondOutChars = secondSerialized.length;
+      secondOutBytes = Buffer.byteLength(secondSerialized, "utf8");
       const still = flaw(second.value);
       if (still !== null) {
         note(`${step} rejected twice (${still})`);
         throw new Error(still);
       }
       const ended = Date.now();
-      const serialized = JSON.stringify(second.value ?? "");
       telemetry.record({
         step,
         seat,
@@ -294,8 +305,12 @@ export const createCliTools = ({
         attempts: 2,
         validationRetries: 1,
         status: "retried_ok",
-        brief: `${brief}\n${retryBrief}`,
-        outputChars: serialized.length,
+        brief,
+        retryBrief: retryBriefUsed,
+        firstAttemptOutputChars: firstOutChars,
+        firstAttemptOutputBytes: firstOutBytes,
+        outputChars: secondOutChars,
+        outputBytes: secondOutBytes,
         threadId: second.thread,
         threadMeta: second.threadMeta,
       });
@@ -315,7 +330,10 @@ export const createCliTools = ({
         status: "failed",
         error: (error as Error).message,
         brief,
-        outputChars: 0,
+        ...(retryBriefUsed ? { retryBrief: retryBriefUsed } : {}),
+        ...(attempts > 1 ? { firstAttemptOutputChars: firstOutChars, firstAttemptOutputBytes: firstOutBytes } : {}),
+        outputChars: attempts > 1 ? secondOutChars : firstOutChars,
+        outputBytes: attempts > 1 ? secondOutBytes : firstOutBytes,
         threadId: lastThreadId,
       });
       note(`${step} failed: ${(error as Error).message}`);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -12,7 +12,7 @@ import {
   renderBenchmarkHtml,
   validateBlindJudgeFiling,
 } from "../lib/benchmark.ts";
-import { compileRunTelemetry } from "../lib/telemetry.ts";
+import { compileRunTelemetry, computeMergedActiveMs, TelemetryRecorder } from "../lib/telemetry.ts";
 import type { Run, Seat } from "../lib/types.ts";
 
 const project = dirname(import.meta.dirname);
@@ -209,6 +209,123 @@ test("computeBenchmarkStats removes judge scale bias, computes cross-family scor
   assert.doesNotMatch(html, /<script/);
 });
 
+test("telemetry interval union ignores 3h resume idle gaps, retries count both attempts, Bessel N-1 stddev & proseAuthorFamily are exact", () => {
+  // 1. 3-hour idle gap between Phase 1 (0..10s) and resumed Phase 2 (10810s..10825s) -> active = 25s, NOT 10825s!
+  const activeMs = computeMergedActiveMs([
+    { startMs: 1_000, endMs: 9_000 },
+    { startMs: 2_000, endMs: 11_000 }, // overlaps -> 1s..11s = 10s
+    { startMs: 10_811_000, endMs: 10_826_000 }, // 3h later -> 15s
+  ]);
+  assert.equal(activeMs, 25_000);
+
+  // 2. Retried turn counts Attempt 1 + Attempt 2 input and output tokens/bytes accurately
+  const tmp = mkdtempSync(join(tmpdir(), "council-tel-retry-"));
+  mkdirSync(join(tmp, "dossier"), { recursive: true });
+  writeFileSync(join(tmp, "dossier", "case.md"), "x".repeat(400)); // 400 chars dossier
+  const rec = new TelemetryRecorder(tmp, join(tmp, "dossier"), writeFileSync);
+  const gpt: Seat = { id: "gpt", name: "GPT", instance: "codex", model: "gpt-6", options: {} };
+  rec.record({
+    step: "1-discover-gpt",
+    seat: gpt,
+    isNewThread: true,
+    startedAtMs: 1_000,
+    endedAtMs: 5_000,
+    attempts: 2,
+    validationRetries: 1,
+    status: "retried_ok",
+    brief: "a".repeat(400),
+    retryBrief: "b".repeat(100),
+    firstAttemptOutputChars: 300,
+    outputChars: 500,
+    threadId: "t1",
+  });
+  const compiled = compileRunTelemetry(
+    {
+      id: "c/r1",
+      title: "T",
+      root: tmp,
+      dir: tmp,
+      contextId: "ctx",
+      seats: [gpt],
+      criteria: [{ id: "right", name: "Right", meaning: "" }],
+      web: false,
+    },
+    rec.snapshot(),
+  );
+  // Attempt 1 input = 400 dossier + 400 brief = 800; Attempt 2 input = 800 + 300 firstOut + 100 retry = 1200 -> 2000 chars = 500 tokens!
+  assert.equal(compiled.steps[0].estInputTokens, 500);
+  assert.equal(compiled.steps[0].outputChars, 800); // 300 + 500
+  assert.equal(compiled.steps[0].estOutputTokens, 200);
+  assert.equal(compiled.tokenMethod, "utf8_char_div_4_heuristic");
+  rmSync(tmp, { recursive: true, force: true });
+
+  // 3. Bessel N-1 sample standard deviation & proseAuthorFamily exclusion on Council/Tribunal
+  const claude: Seat = { id: "claude", name: "Claude", instance: "claude", model: "claude-opus", options: {} };
+  const gemini: Seat = { id: "gemini", name: "Gemini", instance: "antigravity", model: "gemini-4", options: {} };
+  const baseTel = compiled;
+  const councilByClaude: ContenderRunRecord = {
+    contenderId: "classic-council",
+    label: "Classic Council",
+    method: "council",
+    primaryFamily: "multi",
+    proseAuthorFamily: "anthropic",
+    modelCount: 3,
+    answer: "Council answer written by Claude.",
+    telemetry: baseTel,
+    runDir: "/tmp",
+  };
+  const soloGpt: ContenderRunRecord = {
+    contenderId: "solo-gpt",
+    label: "Solo GPT",
+    method: "solo",
+    primaryFamily: "openai",
+    proseAuthorFamily: "openai",
+    modelCount: 1,
+    answer: "Solo GPT answer.",
+    telemetry: baseTel,
+    runDir: "/tmp",
+  };
+  const makeJ = (scoreA: number, scoreB: number): BlindJudgeFiling => ({
+    contextId: "ctx",
+    entries: {
+      A: { checked: "ok", axes: { correctness: scoreA, completeness: scoreA, specificity: scoreA, actionability: scoreA }, flaws: [] },
+      B: { checked: "ok", axes: { correctness: scoreB, completeness: scoreB, specificity: scoreB, actionability: scoreB }, flaws: [] },
+    },
+    ranking: scoreA >= scoreB ? ["A", "B"] : ["B", "A"],
+    summary: "ok",
+  });
+  // All 3 judges have identical mean (70), giving A scores [60, 80, 70] -> sample stddev (N-1=2) must be exact 10.00!
+  // And Claude judge gives A (Claude-authored Classic Council) 80, while GPT=60 & Gemini=70 -> crossFamilyScore MUST exclude Claude and equal 65.0!
+  const stats = computeBenchmarkStats({
+    benchmarkId: "b1",
+    caseName: "c",
+    title: "T",
+    contextId: "ctx",
+    startedAtIso: "2026-12-25T00:00:00Z",
+    endedAtIso: "2026-12-25T00:01:00Z",
+    contenders: [councilByClaude, soloGpt],
+    judgeRuns: [
+      { judge: gpt, letterToContenderId: { A: "classic-council", B: "solo-gpt" }, filing: makeJ(6, 8) },
+      { judge: claude, letterToContenderId: { A: "classic-council", B: "solo-gpt" }, filing: makeJ(8, 6) },
+      { judge: gemini, letterToContenderId: { A: "classic-council", B: "solo-gpt" }, filing: makeJ(7, 7) },
+    ],
+  });
+  const councilRow = stats.contenders.find((c) => c.contenderId === "classic-council")!;
+  assert.equal(councilRow.scoreStdDev, 10);
+  assert.equal(councilRow.crossFamilyScore, 65);
+
+  // 4. Open-source packaging checks: MIT LICENSE, seats.example.json, and non-symlink .claude/skills/council/SKILL.md
+  assert.ok(existsSync(join(project, "LICENSE")));
+  assert.ok(existsSync(join(project, "seats.example.json")));
+  const claudeSkillPath = join(project, ".claude", "skills", "council", "SKILL.md");
+  assert.ok(existsSync(claudeSkillPath));
+  assert.equal(lstatSync(join(project, ".claude", "skills", "council")).isSymbolicLink(), false);
+  assert.equal(
+    readFileSync(claudeSkillPath, "utf8"),
+    readFileSync(join(project, ".agents", "skills", "council", "SKILL.md"), "utf8"),
+  );
+});
+
 test("CLI runs leak-proof isolated staging, exports per-run telemetry.xlsx, runs council benchmark, and aggregates council stats", () => {
   const root = mkdtempSync(join(tmpdir(), "council-bench-e2e-"));
   for (const part of ["bin", "lib", "seats.json", "package.json"]) {
@@ -286,7 +403,11 @@ test("CLI runs leak-proof isolated staging, exports per-run telemetry.xlsx, runs
   const benchWb = XLSX.read(readFileSync(join(benchDir, "benchmark.xlsx")));
   assert.deepEqual(benchWb.SheetNames, ["Contenders", "TidyJudgments", "Pairwise", "Phases", "Steps"]);
 
-  // 3. Longitudinal `council stats` aggregates both the run and the benchmark into cases/_metrics/
+  // 3. Longitudinal `council stats` and `council doctor` work cleanly
+  const doctorRes = runCli("doctor");
+  assert.equal(doctorRes.status, 0, doctorRes.stderr);
+  assert.equal((JSON.parse(doctorRes.stdout) as { ok: boolean }).ok, true);
+
   const statsRes = runCli("stats");
   assert.equal(statsRes.status, 0, statsRes.stderr);
   const statsJson = JSON.parse(statsRes.stdout) as { runsCount: number; benchmarksCount: number; outDir: string };

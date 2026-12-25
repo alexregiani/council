@@ -1,7 +1,16 @@
 {
   "name": "council",
-  "private": true,
+  "version": "1.0.0",
+  "description": "Multi-provider AI deliberation, adversarial blackboard tribunal, and blind head-to-head benchmark engine for T3 Code.",
+  "license": "MIT",
   "type": "module",
+  "bin": {
+    "council": "./bin/council.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alexregiani/council.git"
+  },
   "engines": {
     "node": ">=22.18"
   },

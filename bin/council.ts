@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // Puts a task to multiple AIs from different providers — either in classic peer-rated Council mode
 // (best answer wins) or Adversarial Blackboard Tribunal mode (orthogonal roles + arbiter + post-verify).
 //
@@ -8,6 +9,7 @@
 //   node bin/council.ts resume <case>
 //   node bin/council.ts presets
 //   node bin/council.ts install-global
+import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -21,7 +23,7 @@ import { parseAssignments, parseRoleSpec, PRESETS, type PresetGroup, resolvePres
 import { blackboardText, page, text, tribunalPage, tribunalText } from "../lib/report.ts";
 import { cleanupIsolatedStage, createCliTools, loadOrCreateState, prepareIsolatedStage, validateRoster, writeAtomic } from "../lib/runner.ts";
 import { checkT3 } from "../lib/t3.ts";
-import { compileRunTelemetry, exportRunTelemetryFiles } from "../lib/telemetry.ts";
+import { compileRunTelemetry, exportRunTelemetryFiles, inferModelFamily } from "../lib/telemetry.ts";
 import { holdTribunal } from "../lib/tribunal.ts";
 import type { Mode, Run, Seat } from "../lib/types.ts";
 
@@ -77,6 +79,7 @@ COMMANDS
   council benchmark <case> [options]    Run Solo AIs vs. Classic Council vs. Tribunal + blind cross-family judges
                                         -> exports graph-ready CSVs, benchmark.xlsx, and SVG chart benchmark.html
   council stats                         Aggregate all historical runs & benchmarks into cases/_metrics/ (.csv + .xlsx)
+  council doctor                        Verify Node >=22.18, T3 Code connection, seats.json diversity, and tools
   council self-improve [options]        Audit & evolve Council itself (snapshots code, excludes private cases, web on)
   council presets                       Print built-in presets and assignable role keys as JSON
   council install-global                Install $council / /council globally + ~/.local/bin/council CLI
@@ -101,6 +104,7 @@ KEY OPTIONS
   --no-rubric / --no-verify             (Tribunal) Omit 4-axis rubric or skip Phase 5 post-synthesis verification
   --methods solo,council,tribunal       (Benchmark) Contenders to compare head-to-head (default: all three)
   --solo <seatId[,seatId]>              (Benchmark) Limit Solo baselines to specific seat IDs (default: all primary seats)
+  --resume                              (Benchmark) Continue an unfinished benchmark run without repeating completed steps
 
 EXPORTED OUTPUTS & HARD GRAPH TELEMETRY
   result.html / benchmark.html          Interactive T3 Code inline report + pure-SVG Pareto, Gantt & Win-Matrix charts
@@ -123,10 +127,73 @@ EXAMPLES
 `);
 };
 
+const runDoctor = async (seatsFile?: string): Promise<void> => {
+  const checks: { check: string; status: "pass" | "warn" | "fail"; detail: string }[] = [];
+  const [maj, min] = process.versions.node.split(".").map(Number);
+  const nodeOk = maj > 22 || (maj === 22 && min >= 18);
+  checks.push({
+    check: "node_version",
+    status: nodeOk ? "pass" : "fail",
+    detail: `Node ${process.versions.node} (requires >= 22.18 for native TypeScript stripping)`,
+  });
+
+  const seatsPath = seatsFile ? resolve(seatsFile) : join(root, "seats.json");
+  if (!existsSync(seatsPath)) {
+    checks.push({
+      check: "seats_config",
+      status: "fail",
+      detail: `Missing ${seatsPath}. Copy seats.example.json to seats.json and set your T3 Code provider instances.`,
+    });
+  } else {
+    try {
+      const cfg = JSON.parse(readFileSync(seatsPath, "utf8")) as SeatsConfig;
+      const { warnings } = validateRoster(cfg);
+      const families = [...new Set(cfg.seats.map(inferModelFamily))];
+      checks.push({
+        check: "seats_config",
+        status: warnings.length > 0 || families.length < 2 ? "warn" : "pass",
+        detail: `${cfg.seats.length} primary seat(s) across ${families.length} model family/families (${families.join(", ")})${warnings.length > 0 ? ` — ${warnings.join(" ")}` : ""}`,
+      });
+    } catch (err) {
+      checks.push({ check: "seats_config", status: "fail", detail: (err as Error).message });
+    }
+  }
+
+  try {
+    await checkT3(root);
+    checks.push({ check: "t3_connection", status: "pass", detail: `T3 Code reachable and project registered (${root})` });
+  } catch (err) {
+    checks.push({
+      check: "t3_connection",
+      status: "fail",
+      detail: `${(err as Error).message} (ensure T3 Code is running and ${root} is registered as a project)`,
+    });
+  }
+
+  const tu = spawnSync("textutil", ["-help"], { encoding: "utf8" });
+  const hasTextutil = tu.error === undefined;
+  checks.push({
+    check: "docx_exporter",
+    status: hasTextutil ? "pass" : "warn",
+    detail: hasTextutil
+      ? "macOS textutil available (.docx deliverable export & legacy .doc/.rtf intake enabled)"
+      : "textutil not found (.docx/.xlsx/.pdf/CSV/code intake & .xlsx/CSV/.patch exports work; .docx deliverable export skipped)",
+  });
+
+  const ok = !checks.some((c) => c.status === "fail");
+  console.log(JSON.stringify({ ok, checks }, null, 2));
+  if (!ok) process.exitCode = 1;
+};
+
 const installGlobal = (): void => {
   const home = homedir();
   const srcSkill = join(root, ".agents", "skills", "council", "SKILL.md");
   const raw = readFileSync(srcSkill, "utf8");
+  // Keep workspace `.claude/skills/council/SKILL.md` synced as a real file (Windows-safe, no POSIX symlink required)
+  const localClaudeSkillDir = join(root, ".claude", "skills", "council");
+  mkdirSync(localClaudeSkillDir, { recursive: true });
+  writeFileSync(join(localClaudeSkillDir, "SKILL.md"), raw);
+
   const patched = raw.replaceAll("node bin/council.ts", `node "${join(root, "bin", "council.ts")}"`);
 
   const targets = [
@@ -500,6 +567,7 @@ const main = async (): Promise<void> => {
       shard: { type: "boolean", default: false },
       "no-verify": { type: "boolean", default: false },
       "pin-roles": { type: "boolean", default: false },
+      resume: { type: "boolean", default: false },
       mode: { type: "string" },
       preset: { type: "string" },
       perspective: { type: "string" },
@@ -516,6 +584,7 @@ const main = async (): Promise<void> => {
   if (values.help || command === "help" || command === undefined) return showHelp();
   if (command === "presets") return showPresets();
   if (command === "install-global") return installGlobal();
+  if (command === "doctor") return runDoctor(values["seats-file"]);
   if (command === "stats" || command === "metrics") {
     const summary = aggregateWorkspaceStats(root);
     console.log(JSON.stringify(summary, null, 2));
@@ -562,6 +631,7 @@ const main = async (): Promise<void> => {
       quick: values.quick,
       noRubric: values["no-rubric"],
       noVerify: values["no-verify"],
+      resume: values.resume,
       note: (line) => console.log(`[bench] ${line}`),
     });
     console.log(
@@ -603,7 +673,7 @@ const main = async (): Promise<void> => {
   }
   if (name !== undefined && command === "resume") return resume(name);
   throw new Error(
-    `Usage: node bin/council.ts start <case> [--mode council|tribunal] [--preset <${Object.keys(PRESETS).join("|")}>] [--perspective "..."] [--role "Title::Lens::Mandate"] [--assign <seat>=<role>] [--pin-roles] [--arbiter <seatId>] [--seats-file <path>] [--shard] [--no-verify] [--web] [--failover] [--quick] [--no-rubric], or: benchmark <case> [--methods solo,council,tribunal] [--solo <seatIds>], stats, self-improve [--focus "..."] [--no-web] [--failover] [--shard], resume <case>, presets, install-global, help`,
+    `Usage: node bin/council.ts start <case> [--mode council|tribunal] [--preset <${Object.keys(PRESETS).join("|")}>] [--perspective "..."] [--role "Title::Lens::Mandate"] [--assign <seat>=<role>] [--pin-roles] [--arbiter <seatId>] [--seats-file <path>] [--shard] [--no-verify] [--web] [--failover] [--quick] [--no-rubric], or: benchmark <case> [--methods solo,council,tribunal] [--solo <seatIds>] [--resume], stats, doctor, self-improve [--focus "..."] [--no-web] [--failover] [--shard], resume <case>, presets, install-global, help`,
   );
 };
 

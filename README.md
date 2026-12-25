@@ -18,7 +18,7 @@ npm install
 npm test
 ```
 
-1. **Customize `seats.json`** to match your own T3 Code provider instance IDs and models (2–5 primary `seats`, an optional decoupled `arbiter` for tribunal mode, and optional `fallbacks` for `--failover`).
+1. **Configure `seats.json`** (see [seats.example.json](./seats.example.json)) to match your T3 Code provider instance IDs and models (2–5 primary `seats`, an optional decoupled `arbiter` for tribunal mode, and optional `fallbacks` for `--failover`), then run `node bin/council.ts doctor` to verify Node `>= 22.18`, T3 Code connectivity, and model-family diversity.
 2. **Register the folder as a project in T3 Code** (or run `node bin/council.ts install-global` to install the `/council` skill globally for `~/.agents/skills/council` and `~/.claude/skills/council`).
 3. **Run your first case** either by asking in a T3 Code thread inside this project, or manually from the CLI:
    ```sh
@@ -89,6 +89,9 @@ council self-improve --failover [--focus "..."] [--no-web]
 # Resume an interrupted or stopped run (works for both modes, zero repeated work)
 council resume <case>
 
+# Verify Node >= 22.18, T3 Code connection, seats.json diversity, and optional exporters
+council doctor
+
 # List built-in role presets
 council presets
 
@@ -100,4 +103,5 @@ node bin/council.ts install-global
 
 - **Quota failover (`--failover`):** If a primary seat in `seats.json` (like Codex) hits its usage limit in Round 1, `--failover` automatically swaps in a configured backup seat from `fallbacks` in `seats.json` to keep a full 3-AI panel running. Without `--failover`, Council continues cleanly with the remaining 2 seats.
 - **Self-audits:** Run `node bin/council.ts self-improve --failover` to snapshot Council's own codebase (excluding private `cases/`), research newer multi-agent workflows online, and hand back a Plan-Mode Evolution Blueprint without modifying files.
-- **Tests:** Run `npm test` after any change.
+- **Tests:** Run `npm test` (runs strict `tsc --noEmit` + full unit & CLI integration suite) after any change.
+- **License:** [MIT](./LICENSE).

@@ -116,8 +116,10 @@ export type StepTelemetry = {
   status: "ok" | "retried_ok" | "failed";
   error?: string;
   promptChars: number;
+  promptBytes: number;
   referencedFilesChars: number;
   outputChars: number;
+  outputBytes: number;
   estInputTokens: number;
   estOutputTokens: number;
   estTotalTokens: number;
@@ -164,8 +166,10 @@ export type SeatTelemetrySummary = {
   meanTurnMs: number;
   maxTurnMs: number;
   promptChars: number;
+  promptBytes: number;
   referencedFilesChars: number;
   outputChars: number;
+  outputBytes: number;
   estInputTokens: number;
   estOutputTokens: number;
   estTotalTokens: number;
@@ -203,9 +207,14 @@ export type RunTelemetry = {
   preset: string;
   startedAtIso: string;
   endedAtIso: string;
+  tokenMethod: "utf8_char_div_4_heuristic";
   summary: {
+    /** Active merged wall-clock execution time (excludes idle gaps between crash and `resume`). */
     wallClockMs: number;
     wallClockSec: number;
+    /** Raw calendar elapsed time from first turn start to final turn completion. */
+    calendarSpanMs: number;
+    calendarSpanSec: number;
     cumulativeComputeMs: number;
     cumulativeComputeSec: number;
     parallelismSpeedup: number;
@@ -218,8 +227,10 @@ export type RunTelemetry = {
     dossierChars: number;
     estDossierTokens: number;
     totalPromptChars: number;
+    totalPromptBytes: number;
     totalReferencedFilesChars: number;
     totalOutputChars: number;
+    totalOutputBytes: number;
     estInputTokens: number;
     estOutputTokens: number;
     estTotalTokens: number;

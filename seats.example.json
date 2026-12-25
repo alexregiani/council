@@ -1,0 +1,33 @@
+{
+  "seats": [
+    {
+      "id": "gpt",
+      "name": "OpenAI Seat",
+      "instance": "codex",
+      "model": "gpt-5",
+      "options": { "reasoningEffort": "high" }
+    },
+    {
+      "id": "claude",
+      "name": "Anthropic Seat",
+      "instance": "claudeAgent",
+      "model": "claude-opus-4-6",
+      "options": { "effort": "high" }
+    },
+    {
+      "id": "gemini",
+      "name": "Google Seat",
+      "instance": "antigravity",
+      "model": "gemini-2.5-pro",
+      "options": { "thought_level": "high" }
+    }
+  ],
+  "arbiter": {
+    "id": "arbiter",
+    "name": "Decoupled Arbiter",
+    "instance": "claudeAgent",
+    "model": "claude-opus-4-6",
+    "options": { "effort": "high" }
+  },
+  "fallbacks": []
+}

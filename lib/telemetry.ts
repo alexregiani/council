@@ -101,12 +101,40 @@ export type RawStepRecord = {
   status: "ok" | "retried_ok" | "failed";
   error?: string;
   promptChars: number;
+  promptBytes?: number;
   referencedFilesChars: number;
   effectiveInputChars: number;
   outputChars: number;
+  outputBytes?: number;
   threadId?: string;
   threadLink?: string;
   threadItemsDelta?: number;
+};
+
+/**
+ * Compute exact active execution time as the merged union of `[startMs, endMs]` intervals.
+ * Prevents multi-hour idle gaps before `council resume` from inflating wall-clock latency or crushing speedup.
+ */
+export const computeMergedActiveMs = (intervals: readonly { startMs: number; endMs: number }[]): number => {
+  if (intervals.length === 0) return 0;
+  const sorted = intervals
+    .map((iv) => ({ startMs: iv.startMs, endMs: Math.max(iv.startMs, iv.endMs) }))
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  let total = 0;
+  let curStart = sorted[0].startMs;
+  let curEnd = sorted[0].endMs;
+  for (let i = 1; i < sorted.length; i++) {
+    const next = sorted[i];
+    if (next.startMs <= curEnd) {
+      curEnd = Math.max(curEnd, next.endMs);
+    } else {
+      total += curEnd - curStart;
+      curStart = next.startMs;
+      curEnd = next.endMs;
+    }
+  }
+  total += curEnd - curStart;
+  return Math.max(1, total);
 };
 
 export type PersistedRawTelemetry = {
@@ -164,15 +192,35 @@ export class TelemetryRecorder {
     status: "ok" | "retried_ok" | "failed";
     error?: string;
     brief: string;
+    retryBrief?: string;
+    firstAttemptOutputChars?: number;
+    firstAttemptOutputBytes?: number;
     outputChars: number;
+    outputBytes?: number;
     threadId?: string;
     threadMeta?: { link?: string; itemCount?: number; runCount?: number };
   }): void {
-    const promptChars = entry.brief.length;
+    const initialPromptChars = entry.brief.length;
+    const retryPromptChars = entry.retryBrief ? entry.retryBrief.length : 0;
+    const promptChars = initialPromptChars + retryPromptChars;
+    const promptBytes =
+      Buffer.byteLength(entry.brief, "utf8") + (entry.retryBrief ? Buffer.byteLength(entry.retryBrief, "utf8") : 0);
     const paperChars = measureCitedPapersChars(entry.brief);
     const referencedFilesChars = (entry.isNewThread ? this.dossierChars : 0) + paperChars;
     const priorChars = entry.threadId && !entry.isNewThread ? (this.data.threadAccumulatedChars[entry.threadId] ?? 0) : 0;
-    const effectiveInputChars = priorChars + promptChars + referencedFilesChars;
+
+    // Attempt 1 processes (priorChars + initialPromptChars + referencedFilesChars).
+    // If Attempt 2 runs (`retryBrief`), the provider processes a second full turn in the same thread:
+    // (attempt1Input + firstAttemptOutputChars + retryPromptChars).
+    const attempt1Input = priorChars + initialPromptChars + referencedFilesChars;
+    const firstOutChars = entry.firstAttemptOutputChars ?? 0;
+    const attempt2Input =
+      entry.attempts > 1 ? attempt1Input + firstOutChars + retryPromptChars : 0;
+    const effectiveInputChars = attempt1Input + attempt2Input;
+
+    const totalOutputChars = firstOutChars + entry.outputChars;
+    const totalOutputBytes =
+      (entry.firstAttemptOutputBytes ?? firstOutChars) + (entry.outputBytes ?? entry.outputChars);
 
     let threadItemsDelta: number | undefined;
     if (entry.threadId && entry.threadMeta?.itemCount !== undefined) {
@@ -182,7 +230,7 @@ export class TelemetryRecorder {
     }
     if (entry.threadId && entry.status !== "failed") {
       this.data.threadAccumulatedChars[entry.threadId] =
-        priorChars + promptChars + referencedFilesChars + entry.outputChars;
+        priorChars + promptChars + referencedFilesChars + totalOutputChars;
     }
 
     const rec: RawStepRecord = {
@@ -198,9 +246,11 @@ export class TelemetryRecorder {
       status: entry.status,
       ...(entry.error ? { error: entry.error } : {}),
       promptChars,
+      promptBytes,
       referencedFilesChars,
       effectiveInputChars,
-      outputChars: entry.outputChars,
+      outputChars: totalOutputChars,
+      outputBytes: totalOutputBytes,
       ...(entry.threadId ? { threadId: entry.threadId } : {}),
       ...(entry.threadMeta?.link ? { threadLink: entry.threadMeta.link } : {}),
       ...(threadItemsDelta !== undefined ? { threadItemsDelta } : {}),
@@ -272,8 +322,10 @@ export const compileRunTelemetry = (
       status: r.status,
       ...(r.error ? { error: r.error } : {}),
       promptChars: r.promptChars,
+      promptBytes: r.promptBytes ?? Buffer.byteLength("x".repeat(0)) + r.promptChars,
       referencedFilesChars: r.referencedFilesChars,
       outputChars: r.outputChars,
+      outputBytes: r.outputBytes ?? r.outputChars,
       estInputTokens,
       estOutputTokens,
       estTotalTokens: estInputTokens + estOutputTokens,
@@ -296,9 +348,9 @@ export const compileRunTelemetry = (
   const phases: PhaseTelemetry[] = [...byPhase.values()]
     .sort((a, b) => a[0].phaseIndex - b[0].phaseIndex || a[0].startOffsetMs - b[0].startOffsetMs)
     .map((group) => {
-      const minStart = Math.min(...group.map((g) => g.startOffsetMs));
-      const maxEnd = Math.max(...group.map((g) => g.endOffsetMs));
-      const wallClockMs = Math.max(1, maxEnd - minStart);
+      const wallClockMs = computeMergedActiveMs(
+        group.map((g) => ({ startMs: g.startOffsetMs, endMs: g.endOffsetMs })),
+      );
       const cumulativeComputeMs = group.reduce((acc, g) => acc + g.durationMs, 0);
       const durations = group.map((g) => g.durationMs);
       const slowest = [...group].sort((a, b) => b.durationMs - a.durationMs)[0];
@@ -427,8 +479,10 @@ export const compileRunTelemetry = (
       meanTurnMs: mySteps.length > 0 ? Math.round(totalComputeMs / mySteps.length) : 0,
       maxTurnMs: mySteps.length > 0 ? Math.max(...mySteps.map((s) => s.durationMs)) : 0,
       promptChars: mySteps.reduce((a, s) => a + s.promptChars, 0),
+      promptBytes: mySteps.reduce((a, s) => a + s.promptBytes, 0),
       referencedFilesChars: mySteps.reduce((a, s) => a + s.referencedFilesChars, 0),
       outputChars: mySteps.reduce((a, s) => a + s.outputChars, 0),
+      outputBytes: mySteps.reduce((a, s) => a + s.outputBytes, 0),
       estInputTokens,
       estOutputTokens,
       estTotalTokens: estInputTokens + estOutputTokens,
@@ -457,7 +511,11 @@ export const compileRunTelemetry = (
     };
   });
 
-  const wallClockMs = Math.max(1, finalMs - originMs);
+  const calendarSpanMs = Math.max(1, finalMs - originMs);
+  const wallClockMs =
+    orderedRaw.length > 0
+      ? computeMergedActiveMs(orderedRaw.map((s) => ({ startMs: s.startedAtMs, endMs: s.endedAtMs })))
+      : calendarSpanMs;
   const cumulativeComputeMs = steps.reduce((a, s) => a + s.durationMs, 0);
   const estInputTokens = steps.reduce((a, s) => a + s.estInputTokens, 0);
   const estOutputTokens = steps.reduce((a, s) => a + s.estOutputTokens, 0);
@@ -471,9 +529,12 @@ export const compileRunTelemetry = (
     preset,
     startedAtIso: new Date(originMs).toISOString(),
     endedAtIso: new Date(finalMs).toISOString(),
+    tokenMethod: "utf8_char_div_4_heuristic",
     summary: {
       wallClockMs,
       wallClockSec: round2(wallClockMs / 1000),
+      calendarSpanMs,
+      calendarSpanSec: round2(calendarSpanMs / 1000),
       cumulativeComputeMs,
       cumulativeComputeSec: round2(cumulativeComputeMs / 1000),
       parallelismSpeedup: round2(cumulativeComputeMs / wallClockMs),
@@ -486,8 +547,10 @@ export const compileRunTelemetry = (
       dossierChars: dossierStats.chars,
       estDossierTokens: Math.ceil(dossierStats.chars / 4),
       totalPromptChars: steps.reduce((a, s) => a + s.promptChars, 0),
+      totalPromptBytes: steps.reduce((a, s) => a + s.promptBytes, 0),
       totalReferencedFilesChars: steps.reduce((a, s) => a + s.referencedFilesChars, 0),
       totalOutputChars: steps.reduce((a, s) => a + s.outputChars, 0),
+      totalOutputBytes: steps.reduce((a, s) => a + s.outputBytes, 0),
       estInputTokens,
       estOutputTokens,
       estTotalTokens: estInputTokens + estOutputTokens,
@@ -534,8 +597,10 @@ export const STEP_CSV_HEADERS = [
   "validation_retries",
   "status",
   "prompt_chars",
+  "prompt_bytes",
   "referenced_files_chars",
   "output_chars",
+  "output_bytes",
   "est_input_tokens",
   "est_output_tokens",
   "est_total_tokens",
@@ -568,8 +633,10 @@ export const stepToRow = (s: StepTelemetry): (string | number | boolean | null)[
   s.validationRetries,
   s.status,
   s.promptChars,
+  s.promptBytes,
   s.referencedFilesChars,
   s.outputChars,
+  s.outputBytes,
   s.estInputTokens,
   s.estOutputTokens,
   s.estTotalTokens,
@@ -644,8 +711,10 @@ export const SEAT_CSV_HEADERS = [
   "mean_turn_sec",
   "max_turn_sec",
   "prompt_chars",
+  "prompt_bytes",
   "referenced_files_chars",
   "output_chars",
+  "output_bytes",
   "est_input_tokens",
   "est_output_tokens",
   "est_total_tokens",
@@ -693,8 +762,10 @@ export const seatToRow = (t: RunTelemetry, s: SeatTelemetrySummary): (string | n
   round2(s.meanTurnMs / 1000),
   round2(s.maxTurnMs / 1000),
   s.promptChars,
+  s.promptBytes,
   s.referencedFilesChars,
   s.outputChars,
+  s.outputBytes,
   s.estInputTokens,
   s.estOutputTokens,
   s.estTotalTokens,
@@ -749,7 +820,9 @@ export const exportRunTelemetryFiles = (
     ["Preset", telemetry.preset],
     ["Started At", telemetry.startedAtIso],
     ["Ended At", telemetry.endedAtIso],
-    ["Wall-Clock Seconds", telemetry.summary.wallClockSec],
+    ["Token Accounting Method", telemetry.tokenMethod],
+    ["Active Wall-Clock Seconds (excl. resume idle gaps)", telemetry.summary.wallClockSec],
+    ["Calendar Span Seconds", telemetry.summary.calendarSpanSec],
     ["Cumulative Compute Seconds", telemetry.summary.cumulativeComputeSec],
     ["Parallelism Speedup (x)", telemetry.summary.parallelismSpeedup],
     ["Total LLM Calls", telemetry.summary.totalCalls],
@@ -759,7 +832,9 @@ export const exportRunTelemetryFiles = (
     ["Failovers", telemetry.summary.failoverCount],
     ["Dossier Files", telemetry.summary.dossierFiles],
     ["Dossier Chars", telemetry.summary.dossierChars],
-    ["Est. Dossier Tokens", telemetry.summary.estDossierTokens],
+    ["Total Prompt Bytes (exact UTF-8)", telemetry.summary.totalPromptBytes],
+    ["Total Output Bytes (exact UTF-8)", telemetry.summary.totalOutputBytes],
+    ["Est. Dossier Tokens (char/4)", telemetry.summary.estDossierTokens],
     ["Est. Total Input Tokens", telemetry.summary.estInputTokens],
     ["Est. Total Output Tokens", telemetry.summary.estOutputTokens],
     ["Est. Total Tokens", telemetry.summary.estTotalTokens],
