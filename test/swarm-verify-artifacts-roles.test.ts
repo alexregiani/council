@@ -333,3 +333,15 @@ test("CLI supports --assign, --arbiter, --shard, and exports deliverables/ end-t
   assert.ok(existsSync(join(runDir, "deliverables", "artifacts.json")));
   rmSync(root, { recursive: true, force: true });
 });
+
+test("council help and --help exit 0 with readable guide of modes, presets, role keys, and flags", () => {
+  for (const arg of ["help", "--help", "-h"]) {
+    const out = spawnSync(process.execPath, [join(project, "bin", "council.ts"), arg], { encoding: "utf8" });
+    assert.equal(out.status, 0, out.stderr);
+    assert.match(out.stdout, /MODES/);
+    assert.match(out.stdout, /PRESETS & ASSIGNABLE ROLE KEYS/);
+    assert.match(out.stdout, /--assign/);
+    assert.match(out.stdout, /--shard/);
+    assert.match(out.stdout, /deliverables\//);
+  }
+});

@@ -7,6 +7,10 @@ description: Put any question, document, spreadsheet, contract, or codebase to A
 
 You set the task, choose the right mode, and start the run. You do not answer the task yourself: an answer from you would steer the others.
 
+## Instant Help (`$council help`)
+
+If the user typed `$council help`, `/council help`, or asked *"what can council do?"* / *"show council options"*, **do NOT start a run**. Immediately run `node bin/council.ts help` and present a crisp, readable cheat sheet of the two modes (`council` vs `tribunal`), built-in presets & assignable role keys, AI/Judge assignment, key flags (`--shard`, `--failover`, `--quick`, `--web`), and exported `deliverables/` files, then ask if they want to launch a run.
+
 ## 0. Interactive Picker (Whenever Options Aren't Already Specified)
 
 If the user invoked `$council` / `/council` without explicitly specifying mode, preset, or flags, **do not ask them to type CLI flags**. Immediately call the interactive multiple-choice question tool (`ask_question` / `AskUserQuestion`) so they can click their selections:

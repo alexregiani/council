@@ -41,6 +41,59 @@ const showPresets = (): void => {
   console.log(JSON.stringify({ presets: out }, null, 2));
 };
 
+const showHelp = (): void => {
+  const presetLines = Object.values(PRESETS).map((p) => {
+    const keys = p.roles.map((r) => r.key ?? r.title).join(", ");
+    return `  ${p.id.padEnd(15)} ${p.name}  [roles: ${keys}]`;
+  });
+  console.log(`Council — Multi-Provider Deliberation & Adversarial Tribunal for T3 Code
+
+MODES
+  council (default)   Best answer wins: blind draft -> bias-corrected peer rating -> improve -> re-rate -> fix/confirm.
+  tribunal            Orthogonal specialists -> blind discovery (up to 12 issues/seat) -> grounded cross-exam
+                      -> selective rebuttal -> Proof-Over-Plurality Decoupled Arbiter -> Phase 5 verification & repair.
+
+COMMANDS
+  council start <case> [options]        Build locked dossier (.docx/.xlsx/.pdf/code/images) & run all rounds
+  council resume <case>                 Continue an interrupted run without repeating completed steps
+  council self-improve [options]        Audit & evolve Council itself (snapshots code, excludes private cases, web on)
+  council presets                       Print built-in presets and assignable role keys as JSON
+  council install-global                Install $council / /council globally + ~/.local/bin/council CLI
+  council help  (or --help / -h)        Show this cheat sheet
+
+PRESETS & ASSIGNABLE ROLE KEYS  (--preset <id>  |  --assign <seatId>=<roleKey>)
+${presetLines.join("\n")}
+
+KEY OPTIONS
+  --mode council|tribunal               Choose deliberation mode (default: council)
+  --preset <id>                         Use a specialist role preset from the list above
+  --perspective "<text>"                Lock client/stakeholder perspective (e.g. "Supplier", "Series B CFO")
+  --role "Title::Lens::Mandate"         Add custom specialist roles (repeatable)
+  --assign <seatId>=<role>              Pin a specific AI to a role key, 1..N index, or custom spec (repeatable)
+  --pin-roles                           Keep preset roles in seats.json order (1..N) instead of shuffling
+  --arbiter <seatId>                    Choose which AI acts as the Decoupled Arbiter (tribunal mode)
+  --seats-file <path>                   Use a custom roster JSON for this run without editing seats.json
+  --shard                               Run Sharded Swarm Pre-Scan across sections/sheets/files on huge dossiers
+  --failover                            Hot-swap failed/quota-limited primary seats or Arbiter from fallbacks
+  --web / --no-web                      Enable web search (off by default on start; on by default on self-improve)
+  --quick                               (Classic) Exit after Round 2 only when all 6 strict consensus floors pass
+  --no-rubric / --no-verify             (Tribunal) Omit 4-axis rubric or skip Phase 5 post-synthesis verification
+
+EXPORTED OUTPUTS (in cases/<name>/runs/<timestamp>/)
+  result.html                           Interactive T3 Code inline report (Human Escalation Cards, Rubric, Ledger)
+  answer.md / result.md / blackboard.md Final deliverable, executive summary, and full claim audit trail
+  deliverables/                         Auto-exported Word (.docx), Excel (.xlsx), CSVs, unified .patch +
+                                        deterministic Debit=Credit journal balance and code syntax checks
+
+EXAMPLES
+  # In T3 Code: type "$council" + Enter for clickable choice cards, or "$council help" for this guide
+  council start msa --mode tribunal --preset lawyers --perspective "Supplier" --failover
+  council start q4 --mode tribunal --preset accountants --assign gpt=forensic --assign claude=gaap --shard --failover
+  council start billing --quick --failover
+  council self-improve --failover --focus "Reduce latency"
+`);
+};
+
 const installGlobal = (): void => {
   const home = homedir();
   const srcSkill = join(root, ".agents", "skills", "council", "SKILL.md");
@@ -391,6 +444,7 @@ const main = async (): Promise<void> => {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
+      help: { type: "boolean", short: "h", default: false },
       web: { type: "boolean", default: false },
       "no-web": { type: "boolean", default: false },
       failover: { type: "boolean", default: false },
@@ -411,6 +465,7 @@ const main = async (): Promise<void> => {
     },
   });
   const [command, name] = positionals;
+  if (values.help || command === "help" || command === undefined) return showHelp();
   if (command === "presets") return showPresets();
   if (command === "install-global") return installGlobal();
   if (command === "self-improve") {
