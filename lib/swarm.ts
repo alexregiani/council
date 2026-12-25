@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { dossierDirOf } from "./briefs.ts";
 import { compileDossierFiles, dossierFilesIn } from "./intake.ts";
 import { PRESETS } from "./presets.ts";
-import type { SessionRunner, Tools } from "./runner.ts";
+import { requireAll, type SessionRunner, type Tools } from "./runner.ts";
 import { list, object, oneOf, TEXT } from "./schema.ts";
 import { findQuote, inlineClean, quoted } from "./text.ts";
 import type { Run, Severity, SwarmPreScanSummary, SwarmShardCandidate } from "./types.ts";
@@ -254,6 +254,7 @@ export const runSwarmPreScan = async (
     }
   };
 
+  const failures: string[] = [];
   const shardOutputs = await Promise.all(
     shards.map(async (shard, idx) => {
       const workerSeat = seats[idx % seats.length];
@@ -280,7 +281,11 @@ export const runSwarmPreScan = async (
           ),
         );
         return { shard, findings: filing.findings };
-      } catch {
+      } catch (error) {
+        if (requireAll(run)) {
+          failures.push(step + " — " + (error as Error).message);
+          return { shard, findings: [] };
+        }
         // If one ephemeral worker fails and a different active seat exists, try once on the next seat
         const altSeat = seats[(idx + 1) % seats.length];
         if (altSeat.id === workerSeat.id) return { shard, findings: [] };
@@ -308,6 +313,7 @@ export const runSwarmPreScan = async (
     }),
   );
 
+  if (failures.length) throw new Error("Shard coverage incomplete. " + failures.join(" | "));
   const candidates: SwarmShardCandidate[] = [];
   const seenKeys = new Set<string>();
   let num = 1;

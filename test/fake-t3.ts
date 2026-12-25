@@ -37,7 +37,8 @@ else {
   // While there is a file called "down", every turn it matches fails the way it does when a provider goes down.
   const down = existsSync(join(home, "down")) && new RegExp(readFileSync(join(home, "down"), "utf8")).test(`${model} ${JSON.stringify(schema)}`);
   if (down) {
-    console.log(JSON.stringify({ ...turn, status: "failed", error: "The provider is down." }));
+    const error = existsSync(join(home, "failure-message")) ? readFileSync(join(home, "failure-message"), "utf8") : "The provider is down.";
+    console.log(JSON.stringify({ ...turn, status: "failed", error }));
     process.exitCode = 1;
   } else {
     const badContext =

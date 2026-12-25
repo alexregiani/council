@@ -21,7 +21,7 @@ import {
   repairSynthesisFlaw,
   verifySynthesisFlaw,
 } from "./rigor.ts";
-import { createSessionRunner, type Tools } from "./runner.ts";
+import { createSessionRunner, requireAll, type Tools } from "./runner.ts";
 import { each, list, object, oneOf, PCT, RUBRIC5, TEXT, YES } from "./schema.ts";
 import { runSwarmPreScan } from "./swarm.ts";
 import type { Schema } from "./t3.ts";
@@ -781,7 +781,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
     const draftPaper = tools.paper("5-draft", formatVerificationDraftPaper(issues, finalDeliverable));
     const verifySeats = runner.activeSeats();
 
-    // Soft parallel check so one late provider limit during Phase 5 does not abort a finished ruling
+    const failures: string[] = [];
     const verifyEntries = await Promise.all(
       verifySeats.map(async (seat) => {
         try {
@@ -794,6 +794,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
           );
           return { seatId: seat.id, alias: aliases[seat.id], filing: v };
         } catch (err) {
+          failures.push(seat.id + " — " + (err as Error).message);
           runner.absent.push({ seat: seat.id, reason: (err as Error).message });
           return null;
         }
@@ -801,6 +802,9 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
     );
 
     const validVerifications = verifyEntries.filter((x): x is NonNullable<typeof x> => x !== null);
+    if (failures.length && (requireAll(run) || validVerifications.length < 2)) {
+      throw new Error("Final verification incomplete. " + failures.join(" | "));
+    }
     const missingSet = new Set<string>();
     const fatalRegs: (SynthesisVerifyFiling["regressions"][number] & { fromAlias: string })[] = [];
     let approvals = 0;
@@ -872,10 +876,11 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
             explanation: repaired.resolutions[d.id].explanation,
           })),
         };
-      } catch {
-        // Keep the Phase 4 deliverable intact while surfacing the unpatched verification warnings
+      } catch (err) {
+        if (requireAll(run)) throw err;
+        runner.absent.push({ seat: effectiveArbiter.id, reason: (err as Error).message });
         verification = {
-          status: "verified",
+          status: "incomplete",
           reviewers: validVerifications.length,
           approvals,
           missingRulingsReported,

@@ -1,3 +1,5 @@
+import type { Decision } from "./routing.ts";
+
 /** One of the AIs on the council. */
 export type Seat = {
   id: string;
@@ -89,10 +91,16 @@ export type ExportedArtifacts = {
   checks: ArtifactCheck[];
 };
 
-export type ModelFamily = "openai" | "anthropic" | "google" | "other";
+export type ModelFamily = "openai" | "anthropic" | "google" | "xai" | "other";
 
 /** Micro-level hard telemetry for a single LLM turn (Gantt, latency, retry, char/token, and tool-item ready). */
 export type StepTelemetry = {
+  routing?: Pick<Decision, "policy" | "risk" | "difficulty" | "responsibility"> & {
+    source?: Decision["source"];
+    cases?: number;
+    tier?: string;
+    effort?: string;
+  };
   runId: string;
   caseName: string;
   mode: "council" | "tribunal" | "solo";
@@ -201,6 +209,7 @@ export type SeatTelemetrySummary = {
 
 /** Complete hard quantitative telemetry attached to every finished run (`result.telemetry` + `telemetry.json`). */
 export type RunTelemetry = {
+  routing?: Decision;
   runId: string;
   caseName: string;
   mode: "council" | "tribunal" | "solo";
@@ -245,6 +254,8 @@ export type RunTelemetry = {
 
 /** Everything a council or tribunal needs, fixed when it starts and kept as run.json. */
 export type Run = {
+  requireAll?: boolean;
+  routing?: Decision;
   id: string;
   title: string;
   root: string;
@@ -496,7 +507,7 @@ export type SynthesisRepairFiling = {
 };
 
 export type SynthesisVerification = {
-  status: "verified" | "repaired" | "skipped";
+  status: "verified" | "repaired" | "skipped" | "incomplete";
   reviewers: number;
   approvals: number;
   missingRulingsReported: string[];

@@ -29,6 +29,75 @@ npm test
    ```
    *(All user material inside `cases/` is gitignored and never leaves your machine except to your configured providers.)*
 
+## How Council chooses models
+
+In T3 Code, ask `$council plan: brainstorm names for an internal tool` for a preview. Or try `$council review this supplier agreement before signature`. The host AI assesses reasoning difficulty, harm from an error and responsibility for the outcome. It passes those assessments into the CLI. The CLI also works alone with local rules. Neither path needs a separate model call for routing.
+
+```sh
+council plan my-case --mode tribunal --preset lawyers
+council start my-case --mode tribunal --preset lawyers
+council start my-case --difficulty low --risk high --responsibility high
+council benchmark my-case --routing auto
+```
+
+- **Auto** is the default for normal runs. Each axis takes `low`, `medium` or `high`. The highest level sets the initial tier. Calibration can adjust eligible choices as described below. A tribunal judge goes one tier higher, up to premium. Failover seats keep their base models. Model and effort stay fixed throughout each thread.
+- **Local rules** scan the case, filenames and extracted text. Sensitive domains, approval language, complex reasoning, sharding, at least 12 sources or 40,000 characters can force premium. Research, attachments, 4,000 characters or an ambiguous task normally require at least standard. Short routine tasks can use economy. Low assessments cannot erase sensitive signals. Keywords can miss context or overreact. Images are not visually classified by the CLI. Inspect the preview and flag high stakes explicitly when needed.
+- **Fixed** uses the original base models. Use `--routing fixed` for a controlled run. An explicit `--arbiter` pins that seat's base model. Benchmarks default to fixed unless you request auto or supply an assessment. Benchmark judges always use the base models. Resume uses the stored roster.
+- **Audit** the plan in `run.json`, `telemetry.json` or benchmark `routing.json`. Step CSVs and Excel include policy, assessments, tier and requested effort alongside the requested model. Prices and effective token charges are unknown. These are configurable relative tiers, with no claim of measured savings or quality parity. Compare fixed and auto on the same cases before trusting a cost advantage.
+
+### Learn from blind comparisons
+
+```sh
+council calibrate homepage-a --mode tribunal --preset design
+council router
+council plan homepage-b --mode tribunal --preset design
+```
+
+Calibration spends provider quota on two or three full panels and a round of blind judging. Run it explicitly on representative cases with frozen sources. Each tier gets the same dossier, role assignments and alias seed. Fixed judges from at least two recognized families see shuffled anonymous entries. Every judge must finish. A per-case report and measurements live in `cases/<case>/calibrations/<stamp>/`. Ordinary panel votes and unrelated solo benchmarks never count as training data.
+
+The router matches mode, preset, broad task category, assessments, model profiles and review settings. For a repeated dossier fingerprint only the most recent completed calibration counts. `council router` lists the groups and writes `cases/_metrics/routing.csv`. Normal runs consult these records automatically. Auto benchmarks exclude the target dossier from learning. Changing models or effort creates a new group.
+
+- High risk, high decision responsibility or high difficulty locks the premium tier and blocks lower-tier trials. A client contract or tax task belongs here even for a trivial edit. Medium risk or responsibility excludes economy.
+- Until a group has **8 distinct dossiers**, the initial rules apply. After that the router picks the lowest configured tier with a mean blind score of at least 80/100, mean correctness of at least 8/10 on every dossier, zero critical flags, a mean loss of at most 2 points against premium and no individual loss above 5. If all tiers fail it selects premium and recommends human review.
+- These thresholds are engineering defaults. Judge ratings can be wrong, and eight cases do not establish statistical equivalence. The objective is the lowest eligible configured tier. Token estimates and wall time are reported separately. Validate on held-out cases and compare actual provider charges before claiming savings.
+
+### When a provider stops
+
+For high risk or high decision responsibility, Council requires the full scheduled review. With `--failover` it can use an explicitly configured backup on another account with the identical model and options during initial discovery or adjudication. Later rounds retain their original reviewers. A missing required response pauses the run after the other responses have checkpointed. A failed final check never counts as approval.
+
+On ordinary work, `--failover` allows the configured backups at initial review and adjudication. The panel may otherwise continue with at least two survivors and reports missing coverage. Use `--require-all` to require all scheduled responses. Benchmarks require all scheduled participants and judges. Calibration also forbids substitutions.
+
+```sh
+council resume my-case                         # latest run
+council resume my-case --run <stamp>           # exact run from pause.json
+council benchmark my-case --resume
+council calibrate my-case --resume
+```
+
+### Automatic resumption and notifications
+
+Install the scheduler once for your checkout. On macOS this registers a per-user LaunchAgent that checks for due work every minute while logged in. An overdue job runs on the next check after wake or login. The worker processes jobs serially. On other systems run `council retry-due` every minute with a user scheduler. Without a worker, queued runs remain paused until you resume them.
+
+```sh
+council scheduler install
+council scheduler status
+council retries
+council cancel-retry my-case --run 2026-12-25-185500-991
+council scheduler remove
+```
+
+- **Timing.** The CLI saves its checkpoint and exits. Quota and rate errors schedule a retry after the latest recognized provider reset plus one minute. Supported hints include relative durations, local or UTC clocks, ISO timestamps and Retry-After. Without a recognized hint, the backoff is 1, 2 and 4 hours for quota, or 2, 4 and 8 minutes for rate limits. An unavailable T3 session on wake uses 10, 20 and 40 minutes.
+- **Limits.** Up to three automatic attempts per checkpoint within 24 hours of the first pause, including unsuccessful connection checks. Each attempt is reserved before contacting T3. Jobs beyond that window need manual attention. Oversized contexts, billing problems and unrelated failures stay manual. Detection depends on the provider error text. The timer cannot revive a stopped host chat or a run killed before saving a pause.
+- **Control.** `--no-auto-resume` leaves a pause for manual attention. Cancelling a queued retry preserves completed work. `scheduler remove` stops the worker for this checkout and leaves the queue intact. An explicit manual resume can still retry and will use the remaining automatic budget unless you pass `--no-auto-resume`. Use `--run <stamp>` on resume, benchmark --resume or calibrate --resume to choose an exact checkpoint.
+- **Notifications.** Council emits local desktop notifications on pause, retry, completion, cancellation and exhaustion. Desktop delivery depends on notification permissions. Alerts use a run timestamp without client names or provider text. The durable history is in `notifications.jsonl` next to the report. The current `pause.json` includes the error and recovery command. On Linux, desktop alerts require a graphical session and notify-send. No email, chat or webhook credentials are needed.
+- **Operational requirements.** Keep T3 signed in and reachable by the worker. Use a trusted local checkout and Node installation. The launch agent runs that checkout's code as your account. Remove the agent before moving the checkout or replacing its Node installation. T3 threads must remain available for resumed conversations. If a run completes with reduced coverage, its report lists the missing reviewers and there is no outstanding pause.
+
+### Configure tiers or a fourth provider
+
+Use your T3 instance and model IDs in [seats.json](./seats.json). The base model is your premium choice. An optional `tiers` object on a seat or arbiter can provide `economy` and `standard` profiles, each with `model`, `options` and optionally `name`. Options replace the entire base options object. Missing tiers promote to the next available profile. Seats without tiers stay fixed.
+
+For four families, a practical tribunal starts with three reviewers and a fourth family as the judge. To try Grok, use a T3 provider that exposes it and supports structured output. In a copy of the roster, replace `arbiter` with that provider's actual instance and model, unique ID, name and options. Remove the previous arbiter's tiers. Alternatively add Grok to `seats` for four debating reviewers. Preview with `council plan my-case --mode tribunal --seats-file path/to/roster.json`. The preview works offline and cannot confirm provider availability. The xAI family is tracked separately in telemetry.
+
 ## Two Modes in One Project
 
 ### 1. Classic Council (`council` — Default, Best Answer Wins)
@@ -101,7 +170,6 @@ node bin/council.ts install-global
 
 ## Good to Know
 
-- **Quota failover (`--failover`):** If a primary seat in `seats.json` (like Codex) hits its usage limit in Round 1, `--failover` automatically swaps in a configured backup seat from `fallbacks` in `seats.json` to keep a full 3-AI panel running. Without `--failover`, Council continues cleanly with the remaining 2 seats.
 - **Self-audits:** Run `node bin/council.ts self-improve --failover` to snapshot Council's own codebase (excluding private `cases/`), research newer multi-agent workflows online, and hand back a Plan-Mode Evolution Blueprint without modifying files.
 - **Tests:** Run `npm test` (runs strict `tsc --noEmit` + full unit & CLI integration suite) after any change.
 - **License:** [MIT](./LICENSE).

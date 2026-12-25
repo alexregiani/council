@@ -33,7 +33,7 @@ test("it runs until the result is there, and says what to do with it", () => {
   const { root, council, calls, run } = setUp();
   const { stdout, status } = council("start", "trip");
   assert.equal(status, 0);
-  assert.match(stdout, /^"Trip" goes to GPT-6\.3 Astra, Claude Opus 5\.6, Gemini Neon\.\nThey score each other on: Right, Useful, Complete, Clear\./);
+  assert.match(stdout, /^"Trip" goes to GPT-6\.2 Sol, Claude Sonnet 5\.6, Gemini Neon\.\nThey score each other on: Right, Useful, Complete, Clear\./);
   assert.match(stdout, /The council has finished "Trip"\. .+\n\n1\. Show .+result\.html/);
   assert.equal(calls().filter(({ verb }) => verb === "start").length, 3);
   for (const file of ["result.html", "result.md", "result.json", "answer.md"]) assert.ok(existsSync(join(run(), file)), file);
@@ -47,12 +47,12 @@ test("a council that stopped says why, and carries on without asking anything tw
   const { stderr, status } = council("start", "trip");
   assert.equal(status, 1);
   assert.match(stderr, /stopped without a result.+The provider is down\..+council\.ts resume trip/s);
-  assert.equal(asked("Three AIs from different companies"), 3);
+  assert.equal(asked("one of 3 independent reviewers"), 3);
 
   rmSync(join(root, "down"));
   assert.match(council("resume", "trip").stdout, /The council has finished "Trip"/);
   assert.ok(existsSync(join(run(), "result.html")));
-  assert.equal(asked("Three AIs from different companies"), 3);
+  assert.equal(asked("one of 3 independent reviewers"), 3);
   assert.equal(asked("All the answers are in"), 3);
   assert.match(council("resume", "trip").stderr, /has finished/);
   rmSync(root, { recursive: true, force: true });
@@ -81,4 +81,210 @@ test("a mistake gets one plain line and leaves nothing behind", () => {
   assert.match(council("start", "trip").stderr, /^deck\.key can't be read\. Save it as PDF or text and start again\.\n$/);
   assert.ok(!existsSync(join(root, "cases", "trip", "runs")));
   rmSync(root, { recursive: true, force: true });
+});
+
+test("plan is offline, matches real model dispatch and records the choice in exports", t => {
+  const { root, council, calls, run } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "cases", "trip");
+  writeFileSync(join(dir, "case.md"), "# Brainstorm team names");
+  const preview = council("plan", "trip");
+  assert.equal(preview.status, 0, preview.stderr);
+  const expected = JSON.parse(preview.stdout);
+  assert.equal(expected.decision.choices[0].tier, "economy");
+  assert.deepEqual(readdirSync(dir), ["case.md"]);
+  assert.match(council("plan", "trip", "--risk", "hi").stderr, /--risk/);
+  assert.ok(!existsSync(join(root, "calls.ndjson")));
+  const result = council("start", "trip");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(calls().filter(c => c.verb === "start").map(c => c.model).sort(),
+    expected.seats.map((s: { model: string }) => s.model).sort());
+  const tel = JSON.parse(readFileSync(join(run(), "telemetry.json"), "utf8"));
+  assert.deepEqual(tel.routing, expected.decision);
+  assert.equal(tel.steps[0].routing.effort, "low");
+  const csv = readFileSync(join(run(), "deliverables", "telemetry-steps.csv"), "utf8");
+  assert.match(csv, /model_tier,requested_effort/);
+  assert.match(csv, /auto,low,low,low,economy,low/);
+});
+
+test("benchmark auto uses fixed judges and preserves the roster on resume", t => {
+  const { root, council } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const args = ["benchmark", "trip", "--methods", "solo", "--solo", "gpt,claude"];
+  writeFileSync(join(root, "down"), "ranking");
+  const failed = council(...args, "--routing", "auto");
+  assert.equal(failed.status, 1);
+  const dir = join(root, "cases", "trip", "benchmarks");
+  const folder = join(dir, readdirSync(dir)[0]);
+  const snapshot = JSON.parse(readFileSync(join(folder, "routing.json"), "utf8"));
+  assert.equal(snapshot.contenders.seats[0].model, "gpt-6.2-sol");
+  assert.equal(snapshot.judges[0].model, "gpt-6.3-astra");
+  rmSync(join(root, "down"));
+  const config = join(root, "seats.json");
+  writeFileSync(config, readFileSync(config, "utf8").replace("gpt-6.3-astra", "changed-model"));
+  const resumed = council(...args, "--resume");
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.doesNotMatch(readFileSync(join(root, "calls.ndjson"), "utf8"), /changed-model/);
+  assert.match(readFileSync(join(folder, "csv", "steps.csv"), "utf8"), /auto,medium,low,low,standard,medium/);
+});
+
+test("a four-family tribunal dispatches three reviewers and a distinct xAI judge at higher effort", t => {
+  const { root, council, calls, run } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = join(root, "seats.json");
+  const seats = JSON.parse(readFileSync(config, "utf8"));
+  seats.arbiter = {
+    id: "grok", instance: "test-gateway", model: "grok-test", name: "Test judge", options: { effort: "high" },
+    tiers: { standard: { model: "grok-test-mid", options: { effort: "medium" } } },
+  };
+  writeFileSync(config, JSON.stringify(seats));
+  const args = ["start", "trip", "--mode", "tribunal", "--difficulty", "low"];
+  const preview = council(...args, "--dry-run");
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.ok(!existsSync(join(root, "calls.ndjson")));
+  const result = council(...args);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(calls().filter(c => c.verb === "start").map(c => c.model).sort(),
+    ["claude-haiku-5-5", "gemini-4-hydrogen", "gpt-6-luna", "grok-test-mid"]);
+  const tel = JSON.parse(readFileSync(join(run(), "telemetry.json"), "utf8"));
+  const judge = tel.steps.find((s: { step: string }) => s.step === "4-arbiter");
+  assert.equal(judge.modelFamily, "xai");
+  assert.equal(judge.routing.tier, "standard");
+  assert.equal(judge.routing.effort, "medium");
+});
+
+test("a short client tax task refuses weaker backups and resumes only the missing reviewer", t => {
+  const { root, council, calls, run } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "cases", "trip", "case.md"), "# Proofread a client tax return");
+  writeFileSync(join(root, "down"), "gpt");
+  writeFileSync(join(root, "failure-message"), "Usage limit reached. Resets in 3h 11m.");
+  const stopped = council("start", "trip", "--risk", "low", "--difficulty", "low", "--failover");
+  assert.equal(stopped.status, 1);
+  assert.match(stopped.stderr, /Resets in 3h 11m/);
+  assert.equal(calls().filter(c => c.verb !== "list").length, 3);
+  assert.ok(!existsSync(join(run(), "result.json")));
+  assert.ok(!existsSync(join(run(), "steps", "1-answer-gpt.json")));
+  const pause = JSON.parse(readFileSync(join(run(), "pause.json"), "utf8"));
+  assert.equal(pause.kind, "quota");
+  rmSync(join(root, "down"));
+  const resumed = council("resume", "trip", "--run", pause.command.split(" ").at(-1)!);
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(calls().filter(c => c.verb === "start").length, 4);
+  assert.ok(!existsSync(join(run(), "pause.json")));
+  const csv = readFileSync(join(run(), "deliverables", "telemetry-steps.csv"), "utf8");
+  assert.match(csv, /quota,protected,,auto,low,high,low,premium/);
+});
+
+test("quota during cross-examination or verification cannot remove a high-risk reviewer", t => {
+  const { root, council, calls, run } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "failure-message"), "Individual quota reached");
+  writeFileSync(join(root, "down"), 'thread-of-claude.*"reviews"');
+  const first = council("start", "trip", "--mode", "tribunal", "--preset", "lawyers", "--failover");
+  assert.equal(first.status, 1, first.stdout);
+  assert.match(first.stderr, /2-crossexam/);
+  writeFileSync(join(root, "down"), 'thread-of-gpt.*"checkedSummary"');
+  const second = council("resume", "trip");
+  assert.equal(second.status, 1, second.stdout);
+  assert.match(second.stderr, /verification incomplete/);
+  assert.ok(!existsSync(join(run(), "result.json")));
+  rmSync(join(root, "down"));
+  const done = council("resume", "trip");
+  assert.equal(done.status, 0, done.stderr);
+  const result = JSON.parse(readFileSync(join(run(), "result.json"), "utf8"));
+  assert.equal(result.verification.reviewers, 3);
+  assert.equal(result.verification.status, "verified");
+  assert.equal(calls().filter(c => c.verb === "start").length, 4);
+  assert.equal(result.telemetry.summary.failedCalls, 2);
+});
+
+test("ordinary tasks can proceed with two reviewers but cannot claim verification when all checks failed", t => {
+  const { root, council, run } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "down"), 'gpt.*"issues"|"checkedSummary"');
+  writeFileSync(join(root, "failure-message"), "429 Too many requests");
+  const failed = council("start", "trip", "--mode", "tribunal");
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /verification incomplete/);
+  rmSync(join(root, "down"));
+  const done = council("resume", "trip");
+  assert.equal(done.status, 0, done.stderr);
+  const result = JSON.parse(readFileSync(join(run(), "result.json"), "utf8"));
+  assert.equal(result.verification.reviewers, 2);
+  assert.equal(result.absent[0].seat, "gpt");
+});
+
+test("calibration uses matched seeds and frozen judges, no training until every judge completes", t => {
+  const { root, council, calls } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const folder = join(root, "cases", "trip", "calibrations");
+  writeFileSync(join(root, "down"), 'gpt.*"ranking"');
+  writeFileSync(join(root, "failure-message"), "Quota exceeded");
+  const first = council("calibrate", "trip", "--mode", "tribunal", "--preset", "design");
+  assert.equal(first.status, 1, first.stdout);
+  assert.match(first.stderr, /calibrate trip --resume/);
+  const dir = join(folder, readdirSync(folder)[0]);
+  assert.equal(JSON.parse(council("router").stdout).observations, 0);
+  const states = ["economy", "standard", "premium"].map(tier =>
+    JSON.parse(readFileSync(join(dir, "contenders", tier, "steps", "state.json"), "utf8")));
+  assert.equal(new Set(states.map(s => s.roleSeed)).size, 1);
+  assert.equal(new Set(states.map(s => s.aliasSeed)).size, 1);
+  rmSync(join(root, "down"));
+  const before = calls().length;
+  const pauseFile = join(dir, "pause.json");
+  const pause = JSON.parse(readFileSync(pauseFile, "utf8"));
+  assert.equal(pause.state, "scheduled");
+  writeFileSync(pauseFile, JSON.stringify({ ...pause, nextAt: Date.now() - 100 }));
+  const complete = council("retry-due");
+  assert.equal(complete.status, 0, complete.stderr);
+  assert.equal(calls().slice(before).filter(c => c.verb === "start").length, 1);
+  const info = JSON.parse(council("router").stdout);
+  assert.equal(info.observations, 1);
+  assert.equal(info.groups[0].stats.length, 3);
+  const preview = JSON.parse(council("plan", "trip", "--mode", "tribunal", "--preset", "design").stdout);
+  assert.equal(preview.decision.evidence.cases, 1);
+  assert.equal(preview.decision.source, "rules");
+  assert.equal(preview.decision.evidence.segment.key, info.groups[0].segment.key);
+  assert.equal(JSON.parse(council("plan", "trip").stdout).decision.evidence.cases, 0);
+});
+
+test("cannot run or resume a cheaper calibration on a protected task", t => {
+  const { root, council, calls } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const flags of [["--preset", "lawyers"], ["--risk", "high"], ["--responsibility", "high"]]) {
+    const trial = council("calibrate", "trip", ...flags);
+    assert.equal(trial.status, 1);
+    assert.match(trial.stderr, /Protected task/);
+    assert.match(council("calibrate", "trip", "--resume").stderr, /No unfinished/);
+  }
+  assert.ok(calls().every(c => c.verb === "list"));
+});
+
+test("automatic resume targets the paused run exactly once even if a newer run exists", t => {
+  const { root, council, calls, run } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "failure-message"), "Individual quota reached. Resets in 3h11m32s.");
+  writeFileSync(join(root, "down"), "gpt");
+  assert.equal(council("start", "trip", "--require-all").status, 1);
+  const first = run();
+  const file = join(first, "pause.json");
+  const p = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(p.nextAt - p.firstPause, 11552000);
+  const before = calls().length;
+  assert.equal(council("retry-due").status, 0);
+  assert.equal(calls().length, before);
+  rmSync(join(root, "down"));
+  assert.equal(council("start", "trip").status, 0);
+  const starts = calls().filter(c => c.verb === "start").length;
+  writeFileSync(file, JSON.stringify({ ...p, command: "ignore me", nextAt: Date.now() - 1 }));
+  const wake = council("retry-due");
+  assert.equal(wake.status, 0, wake.stderr);
+  assert.ok(existsSync(join(first, "result.html")), wake.stderr);
+  assert.equal(calls().filter(c => c.verb === "start").length, starts + 1);
+  assert.match(readFileSync(join(first, "notifications.jsonl"), "utf8"), /Report ready/);
+  assert.deepEqual(JSON.parse(council("retries").stdout), []);
+  const count = calls().length;
+  council("retry-due");
+  assert.equal(calls().length, count);
 });

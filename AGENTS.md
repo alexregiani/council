@@ -12,6 +12,8 @@ Multi-provider deliberation engine in T3 Code supporting two modes on one shared
 
 - `seats.json`: primary seats (2–5, optional `"role"` per seat), decoupled `arbiter`, and `fallbacks` (used with `--failover`). Every `id` across `seats`, `fallbacks`, and `arbiter` must be non-empty and unique.
 - `lib/runner.ts` & `lib/schema.ts`: shared validate-before-save checkpointing, atomic `steps/state.json`, slot-ordered multi-hop failover, and isolated Arbiter runner.
+- `lib/routing.ts` and `lib/learning.ts` select eligible tiers using risk floors and matched blind calibrations.
+- `lib/availability.ts`, `lib/recovery.ts` and `lib/scheduler.ts` implement bounded quota recovery. Never execute stored command strings. Resume the exact run and use its persisted roster.
 - `lib/swarm.ts`: semantic Sharded Swarm Pre-Scan (`--shard`) in ephemeral worker threads for large multi-section dossiers.
 - `lib/council.ts`: classic competitive rounds (with opt-in `--quick` early convergence and honest 2-seat tie handling).
 - `lib/tribunal.ts`: Adversarial Blackboard (up to 12 findings/seat) + selective Phase 3 + Proof-Over-Plurality Decoupled Arbiter + Phase 5 Post-Synthesis Verification & Repair (`5-verify` / `6-repair`).

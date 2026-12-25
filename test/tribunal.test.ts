@@ -199,7 +199,7 @@ test("full 4-phase tribunal preserves anonymity, verifies quotes, enforces evide
 });
 
 test("failover hot-swaps a quota-limited primary seat to a backup seat with its role preserved", async () => {
-  const backup = { id: "claude-work", name: "Claude Work", instance: "claudeAgent", model: "claude-opus-5-6", options: {} };
+  const backup = { id: "gpt-backup", name: "GPT Backup", instance: "codexBackup", model: "gpt", options: {} };
   const run = await openTribunalRun({ failover: true, fallbacks: [backup] });
 
   const result = await holdTribunal(run, {
@@ -237,11 +237,11 @@ test("failover hot-swaps a quota-limited primary seat to a backup seat with its 
   });
 
   assert.equal(Object.keys(result.aliases).length, 3);
-  assert.ok("claude-work" in result.aliases);
-  assert.equal(result.roles["claude-work"].title, run.roles!.gpt.title);
+  assert.ok("gpt-backup" in result.aliases);
+  assert.equal(result.roles["gpt-backup"].title, run.roles!.gpt.title);
   assert.equal(result.replaced?.length, 1);
   assert.equal(result.replaced![0].originalSeat, "gpt");
-  assert.equal(result.replaced![0].replacementSeat, "claude-work");
+  assert.equal(result.replaced![0].replacementSeat, "gpt-backup");
 
   rmSync(run.dir, { recursive: true, force: true });
 });

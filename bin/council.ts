@@ -10,29 +10,46 @@
 //   node bin/council.ts presets
 //   node bin/council.ts install-global
 import { spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { scheduler } from "../lib/scheduler.ts";
+import { cancelRetry, retryDue, retryList, withRecovery } from "../lib/recovery.ts";
+import { errorText } from "../lib/availability.ts";
+import { evaluate, MIN_CASES, readObservations } from "../lib/learning.ts";
 import { exportVerifiedArtifacts } from "../lib/artifacts.ts";
-import { aggregateWorkspaceStats, type BenchmarkMethod, runBenchmarkSuite } from "../lib/benchmark.ts";
+import { aggregateWorkspaceStats, type BenchmarkMethod, experimentDirectory, runBenchmarkSuite } from "../lib/benchmark.ts";
 import { deliver, failed } from "../lib/briefs.ts";
 import { hold } from "../lib/council.ts";
-import { buildDossier, readCase } from "../lib/intake.ts";
+import { buildDossier, fingerprint, readCase } from "../lib/intake.ts";
 import { parseAssignments, parseRoleSpec, PRESETS, type PresetGroup, resolvePresetId, resolveRoles } from "../lib/presets.ts";
 import { blackboardText, page, text, tribunalPage, tribunalText } from "../lib/report.ts";
-import { cleanupIsolatedStage, createCliTools, loadOrCreateState, prepareIsolatedStage, validateRoster, writeAtomic } from "../lib/runner.ts";
+import { cleanupIsolatedStage, createCliTools, loadOrCreateState, prepareIsolatedStage, requireAll, validateRoster, writeAtomic } from "../lib/runner.ts";
+import { routeModels, validateRouting, type Roster as SeatsConfig, type RoutingOptions } from "../lib/routing.ts";
 import { checkT3 } from "../lib/t3.ts";
-import { compileRunTelemetry, exportRunTelemetryFiles, inferModelFamily } from "../lib/telemetry.ts";
+import { compileRunTelemetry, exportRunTelemetryFiles, inferModelFamily, toCsv } from "../lib/telemetry.ts";
 import { holdTribunal } from "../lib/tribunal.ts";
 import type { Mode, Run, Seat } from "../lib/types.ts";
 
 const root = dirname(import.meta.dirname);
 
-type SeatsConfig = {
-  seats: Seat[];
-  arbiter?: Seat;
-  fallbacks?: Seat[];
+const showRouter = () => {
+  const observations = readObservations(root);
+  const segments = new Map(observations.map(o => [o.segment.key, o.segment]));
+  const groups = [...segments.values()].map(segment => evaluate(segment, observations));
+  const rows = groups.flatMap(g => g.stats.map(s => [
+    g.segment.key, g.segment.mode, g.segment.preset, g.segment.task, g.segment.difficulty,
+    g.segment.risk, g.segment.responsibility, g.cases, s.tier, s.meanScore, s.meanDelta,
+    s.worstDelta, s.minCorrectness, s.critical, s.meanSeconds, s.meanEstimatedTokens, s.eligible, g.recommended ?? "",
+  ]));
+  const dir = join(root, "cases", "_metrics");
+  mkdirSync(dir, { recursive: true });
+  const csv = join(dir, "routing.csv");
+  writeAtomic(csv, toCsv(["group", "mode", "preset", "task", "difficulty", "risk", "responsibility", "dossiers",
+    "tier", "mean_score", "mean_delta_vs_premium", "worst_delta_vs_premium", "min_correctness", "critical_flags",
+    "mean_seconds", "mean_est_tokens", "eligible", "recommendation"], rows));
+  console.log(JSON.stringify({ observations: observations.length, minimumDistinctDossiers: MIN_CASES, groups, csv }, null, 2));
 };
 
 const showPresets = (): void => {
@@ -74,8 +91,16 @@ MODES
                       -> selective rebuttal -> Proof-Over-Plurality Decoupled Arbiter -> Phase 5 verification & repair.
 
 COMMANDS
+  council plan <case> [options]         Preview model tiers, effort and reasons locally without calling providers
   council start <case> [options]        Build locked dossier (.docx/.xlsx/.pdf/code/images) & run all rounds
-  council resume <case>                 Continue an interrupted run without repeating completed steps
+  council resume <case> [--run <stamp>] Resume a checkpoint after provider reset, defaulting to the latest run
+  council retries                        List paused runs and scheduled retry times
+  council cancel-retry <case> --run <stamp>  Cancel automatic retry and keep checkpoints
+  council scheduler install|status|remove    Manage the macOS user LaunchAgent
+  council retry-due                      Run due jobs once (for external schedulers)
+  council calibrate <case> [--mode ...] Compare eligible tiers blindly. Uses multiple paid panels. No high-risk trials
+  council router                        Review learned choices and export cases/_metrics/routing.csv
+  council calibrate <case> --resume     Continue the latest unfinished calibration with the frozen roster
   council benchmark <case> [options]    Run Solo AIs vs. Classic Council vs. Tribunal + blind cross-family judges
                                         -> exports graph-ready CSVs, benchmark.xlsx, and SVG chart benchmark.html
   council stats                         Aggregate all historical runs & benchmarks into cases/_metrics/ (.csv + .xlsx)
@@ -96,15 +121,21 @@ KEY OPTIONS
   --assign <seatId>=<role>              Pin a specific AI to a role key, 1..N index, or custom spec (repeatable)
   --pin-roles                           Keep preset roles in seats.json order (1..N) instead of shuffling
   --arbiter <seatId>                    Choose which AI acts as the Decoupled Arbiter (tribunal mode)
+  --routing auto|fixed                  Auto selects configured tiers. Fixed uses base models (benchmark default)
+  --difficulty low|medium|high          Assess reasoning needed (start, plan, calibrate, benchmark)
+  --risk low|medium|high                Assess harm if wrong. High forces base models on tiered seats
+  --responsibility low|medium|high      Assess decision authority. Local safety floors always apply in auto
   --seats-file <path>                   Use a custom roster JSON for this run without editing seats.json
   --shard                               Run Sharded Swarm Pre-Scan across sections/sheets/files on huge dossiers
-  --failover                            Hot-swap failed/quota-limited primary seats or Arbiter from fallbacks
+  --failover                            Allow substitutes at initial review or judgment (same model for high stakes)
+  --no-auto-resume                      Leave quota pauses for manual resumption only
+  --require-all                         Pause on missing reviewers (automatic for high stakes and benchmarks)
   --web / --no-web                      Enable web search (off by default on start; on by default on self-improve)
   --quick                               (Classic) Exit after Round 2 only when all 6 strict consensus floors pass
   --no-rubric / --no-verify             (Tribunal) Omit 4-axis rubric or skip Phase 5 post-synthesis verification
   --methods solo,council,tribunal       (Benchmark) Contenders to compare head-to-head (default: all three)
   --solo <seatId[,seatId]>              (Benchmark) Limit Solo baselines to specific seat IDs (default: all primary seats)
-  --resume                              (Benchmark) Continue an unfinished benchmark run without repeating completed steps
+  --resume                              Continue an unfinished benchmark or calibration from its checkpoints
 
 EXPORTED OUTPUTS & HARD GRAPH TELEMETRY
   result.html / benchmark.html          Interactive T3 Code inline report + pure-SVG Pareto, Gantt & Win-Matrix charts
@@ -148,6 +179,7 @@ const runDoctor = async (seatsFile?: string): Promise<void> => {
     try {
       const cfg = JSON.parse(readFileSync(seatsPath, "utf8")) as SeatsConfig;
       const { warnings } = validateRoster(cfg);
+      validateRouting({}, cfg);
       const families = [...new Set(cfg.seats.map(inferModelFamily))];
       checks.push({
         check: "seats_config",
@@ -233,6 +265,10 @@ const installGlobal = (): void => {
 };
 
 type StartOpts = {
+  preview?: boolean;
+  noAutoResume?: boolean;
+  requireAll?: boolean;
+  routing?: RoutingOptions;
   web: boolean;
   mode?: string;
   preset?: string;
@@ -261,10 +297,12 @@ const resolveArbiterOverride = (selector: string | undefined, config: SeatsConfi
       `Unknown --arbiter "${selector}". Available IDs: ${all.map((s) => s.id).join(", ")}.`,
     );
   }
+  // An explicit arbiter choice pins the base model.
+  const { tiers: _tiers, ...pinned } = found;
   const usedPanelOrFallbackIds = new Set([...config.seats, ...(config.fallbacks ?? [])].map((s) => s.id));
   return usedPanelOrFallbackIds.has(found.id)
-    ? { ...found, id: `arbiter-${found.id}`, name: `${found.name} (Arbiter)` }
-    : found;
+    ? { ...pinned, id: `arbiter-${found.id}`, name: `${found.name} (Arbiter)` }
+    : pinned;
 };
 
 const start = async (name: string, opts: StartOpts): Promise<void> => {
@@ -276,11 +314,10 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   const seatsPath = opts.seatsFile ? resolve(opts.seatsFile) : join(root, "seats.json");
   if (!existsSync(seatsPath)) throw new Error(`Seats config not found: ${seatsPath}`);
   const rawConfig = JSON.parse(readFileSync(seatsPath, "utf8")) as SeatsConfig;
-  const arbiter = resolveArbiterOverride(opts.arbiterOverride, rawConfig);
-  const config: SeatsConfig = { ...rawConfig, arbiter };
-  const { seats, fallbacks } = config;
-  const rosterCheck = validateRoster(config);
-  await checkT3(root);
+  const config = { ...rawConfig, arbiter: resolveArbiterOverride(opts.arbiterOverride, rawConfig) };
+  validateRoster(config);
+  validateRouting(opts.routing ?? {}, config);
+  if (!opts.preview) await checkT3(root);
 
   const rawMode = (opts.mode ?? parsed.mode ?? "council").toLowerCase();
   if (rawMode !== "council" && rawMode !== "tribunal") {
@@ -298,9 +335,34 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
 
   const now = new Date();
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
-  const stamp = `${local.slice(0, 10)}-${local.slice(11, 19).replaceAll(":", "")}`;
+  const stamp = `${local.slice(0, 10)}-${local.slice(11, 23).replaceAll(":", "").replace(".", "-")}`;
   const dir = join(caseDir, "runs", stamp);
-  const { contextId, warnings } = await buildDossier(caseDir, join(dir, "dossier"));
+  const prepare = async (folder: string) => {
+    const dossier = join(folder, "dossier");
+    const built = await buildDossier(caseDir, dossier);
+    const routed = routeModels({
+      seats: config.seats,
+      arbiter: mode === "tribunal" ? config.arbiter : undefined,
+      fallbacks: opts.failover ? config.fallbacks : undefined,
+    }, dossier, opts.routing, {
+      root, settings: { judge: config.arbiter, customRoles, assignments, pinRoles, perspective, quick: opts.quick, noVerify: opts.noVerify, noRubric: opts.noRubric },
+      tribunal: mode === "tribunal", preset, shard, web: opts.web, instructions: [perspective, ...opts.roles, ...opts.assigns].join("\n"),
+    });
+    return { ...built, ...routed, warnings: [...built.warnings, ...validateRoster(routed).warnings] };
+  };
+  if (opts.preview) {
+    const temp = mkdtempSync(join(caseDir, ".plan-"));
+    try {
+      const plan = await prepare(temp);
+      resolveRoles(plan.seats, { preset, customRoles, assignments, pinRoles, force: mode === "tribunal", roleSeed: "preview" });
+      const fullPanelRequired = requireAll({ routing: plan.decision, preset, requireAll: opts.requireAll });
+      console.log(JSON.stringify({ mode, preset, fullPanelRequired, ...plan }, null, 2));
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+    return;
+  }
+  const { contextId, warnings, seats, fallbacks, arbiter, decision } = await prepare(dir);
 
   if (opts.verifyStaged && opts.verifyStaged.length > 0) {
     const indexMd = readFileSync(join(dir, "dossier", "INDEX.md"), "utf8");
@@ -323,6 +385,8 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
 
   const run: Run = {
     id: `${name}/${stamp}`,
+    routing: decision,
+    requireAll: opts.requireAll,
     title,
     root,
     dir,
@@ -352,32 +416,56 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   } else {
     console.log(`They score each other on: ${criteria.map((each) => each.name).join(", ")}.`);
   }
-  for (const warning of [...rosterCheck.warnings, ...warnings]) console.log(`Note: ${warning}`);
+  if (requireAll(run)) console.log("All required reviewers must finish. Missing coverage pauses this run.");
+  console.log(`Routing (${decision.policy}): ${decision.choices.map(c => c.id + "=" + c.tier).join(", ")}. ${decision.reasons.join(", ")}.`);
+  for (const warning of warnings) console.log(`Note: ${warning}`);
   console.log(`How far it is: ${join(dir, "log.txt")}`);
-  await carryOut(run);
+  await carryOut(run, false, opts.noAutoResume);
 };
 
-const resume = async (name: string): Promise<void> => {
+const resume = async (name: string, selected?: string, automatic = false, disabled = false): Promise<void> => {
   const runs = join(root, "cases", name, "runs");
   const last = existsSync(runs)
     ? readdirSync(runs)
-        .filter((each) => existsSync(join(runs, each, "run.json")))
+        .filter((each) => (!selected || each === selected) && existsSync(join(runs, each, "run.json")))
         .sort()
         .at(-1)
     : undefined;
+  if (last === undefined && selected) throw new Error("Unknown run: " + selected);
   if (last === undefined) throw new Error(`No council has been started on "${name}".`);
   if (existsSync(join(runs, last, "result.html"))) {
     throw new Error(`That council has finished. Its result is ${join(runs, last, "result.html")}.`);
   }
   const run = JSON.parse(readFileSync(join(runs, last, "run.json"), "utf8")) as Run;
   validateRoster({ seats: run.seats, arbiter: run.arbiter, fallbacks: run.fallbacks });
-  await carryOut(run);
+  if (run.dir !== join(runs, last) || run.id !== name + "/" + last || run.root !== root) throw new Error("Checkpoint identity mismatch.");
+  await carryOut(run, automatic, disabled);
 };
 
-const carryOut = async (run: Run): Promise<void> => {
+const checkOnWake = async () => {
+  try {
+    await checkT3(root);
+  } catch (err) {
+    throw new Error("T3 offline: " + errorText(err));
+  }
+};
+
+const carryOut = async (run: Run, automatic = false, disabled = false): Promise<void> => {
+  try {
+    await withRecovery(run.dir, automatic, disabled, async () => {
+      if (automatic) await checkOnWake();
+      await executeRun(run);
+    });
+  } catch (error) {
+    throw new Error(`\n${failed(run.title, errorText(error))}`);
+  }
+};
+
+const executeRun = async (run: Run): Promise<void> => {
   const { dir, title } = run;
   const mode: Mode = run.mode ?? "council";
   const note = (line: string) => appendFileSync(join(dir, "log.txt"), `${new Date().toTimeString().slice(0, 8)} ${line}\n`);
+  if (fingerprint(join(dir, "dossier")) !== run.contextId) throw new Error("Run dossier changed. Start a new run.");
   const stageDir = prepareIsolatedStage(dir);
   const isolatedRun: Run = { ...run, stageDir };
   const state = loadOrCreateState(dir, isolatedRun.seats);
@@ -387,6 +475,7 @@ const carryOut = async (run: Run): Promise<void> => {
     if (mode === "tribunal") {
       const result = await holdTribunal(isolatedRun, tools);
       const telemetry = compileRunTelemetry(isolatedRun, tools.telemetry!.snapshot(), result, "tribunal");
+      if (result.absent.length) console.warn("Review coverage changed: " + result.absent.map(a => a.seat + " — " + a.reason).join(" | "));
       result.telemetry = telemetry;
       result.artifacts = exportRunTelemetryFiles(
         dir,
@@ -409,6 +498,7 @@ const carryOut = async (run: Run): Promise<void> => {
     } else {
       const result = await hold(isolatedRun, tools);
       const telemetry = compileRunTelemetry(isolatedRun, tools.telemetry!.snapshot(), result, "council");
+      if (result.absent.length) console.warn("Review coverage changed: " + result.absent.map(a => a.seat + " — " + a.reason).join(" | "));
       result.telemetry = telemetry;
       result.artifacts = exportRunTelemetryFiles(
         dir,
@@ -428,8 +518,6 @@ const carryOut = async (run: Run): Promise<void> => {
         )}`,
       );
     }
-  } catch (error) {
-    throw new Error(`\n${failed(title, (error as Error).message, `node bin/council.ts resume ${run.id.split("/")[0]}`)}`);
   } finally {
     cleanupIsolatedStage(stageDir);
   }
@@ -453,6 +541,7 @@ const SELF_AUDIT_MAPPINGS: { src: string; dest: string }[] = [
  * and run a `self-improve` Adversarial Tribunal with web research enabled by default.
  */
 const selfImprove = async ({
+  noAutoResume,
   focus = "",
   web = true,
   failover = false,
@@ -460,6 +549,7 @@ const selfImprove = async ({
   dryRun = false,
   noRubric = false,
 }: {
+  noAutoResume?: boolean;
   focus?: string;
   web?: boolean;
   failover?: boolean;
@@ -538,6 +628,7 @@ ${focusSection}
   }
 
   await start(caseName, {
+    noAutoResume,
     web,
     failover,
     quick: false,
@@ -553,8 +644,9 @@ ${focusSection}
   });
 };
 
-const main = async (): Promise<void> => {
+const main = async (args = process.argv.slice(2), automatic = false): Promise<void> => {
   const { values, positionals } = parseArgs({
+    args,
     allowPositionals: true,
     options: {
       help: { type: "boolean", short: "h", default: false },
@@ -568,6 +660,13 @@ const main = async (): Promise<void> => {
       "no-verify": { type: "boolean", default: false },
       "pin-roles": { type: "boolean", default: false },
       resume: { type: "boolean", default: false },
+      "no-auto-resume": { type: "boolean", default: false },
+      "require-all": { type: "boolean", default: false },
+      run: { type: "string" },
+      routing: { type: "string" },
+      difficulty: { type: "string" },
+      risk: { type: "string" },
+      responsibility: { type: "string" },
       mode: { type: "string" },
       preset: { type: "string" },
       perspective: { type: "string" },
@@ -582,6 +681,29 @@ const main = async (): Promise<void> => {
   });
   const [command, name] = positionals;
   if (values.help || command === "help" || command === undefined) return showHelp();
+  if (values["dry-run"] && !["plan", "start", "self-improve"].includes(command)) {
+    throw new Error("Use council plan <case> to preview model selection without launching provider threads.");
+  }
+  if (command === "scheduler") {
+    console.log(JSON.stringify(scheduler(root, name), null, 2));
+    return;
+  }
+  if (command === "retry-due") return retryDue(root, argv => main(argv, true));
+  if (command === "retries") {
+    console.log(JSON.stringify(retryList(root), null, 2));
+    return;
+  }
+  if (command === "cancel-retry" && name) return cancelRetry(root, name, values.run);
+  if (values.run && command !== "resume" && !values.resume) throw new Error("--run selects a checkpoint for resume only.");
+  if (values.resume && command !== "benchmark" && command !== "calibrate") throw new Error("Use council resume <case>.");
+  const { routing, difficulty, risk, responsibility } = values;
+  const assessment = { routing, difficulty, risk, responsibility };
+  if (command === "benchmark" && (difficulty || risk || responsibility)) assessment.routing ??= "auto";
+  if (Object.values(assessment).some(v => v !== undefined) &&
+      (!["start", "plan", "benchmark", "calibrate"].includes(command) || values.resume)) {
+    throw new Error("Routing options apply only to plan, start or a new experiment. Resume uses the saved models.");
+  }
+  if (command === "router") return showRouter();
   if (command === "presets") return showPresets();
   if (command === "install-global") return installGlobal();
   if (command === "doctor") return runDoctor(values["seats-file"]);
@@ -590,14 +712,17 @@ const main = async (): Promise<void> => {
     console.log(JSON.stringify(summary, null, 2));
     return;
   }
-  if (name !== undefined && command === "benchmark") {
-    const seatsPath = values["seats-file"] ? resolve(values["seats-file"]) : join(root, "seats.json");
-    if (!existsSync(seatsPath)) throw new Error(`Seats config not found: ${seatsPath}`);
-    const rawConfig = JSON.parse(readFileSync(seatsPath, "utf8")) as SeatsConfig;
-    const arbiter = resolveArbiterOverride(values.arbiter, rawConfig);
-    const seatsConfig: SeatsConfig = { ...rawConfig, arbiter };
-    await checkT3(root);
-
+  if (name !== undefined && (command === "benchmark" || command === "calibrate")) {
+    const calibration = command === "calibrate";
+    if (calibration && (values.methods || values.solo)) throw new Error("Use --mode council or --mode tribunal for calibration.");
+    let seatsConfig: SeatsConfig;
+    if (!values.resume) {
+      const seatsPath = values["seats-file"] ? resolve(values["seats-file"]) : join(root, "seats.json");
+      if (!existsSync(seatsPath)) throw new Error(`Seats config not found: ${seatsPath}`);
+      const rawConfig = JSON.parse(readFileSync(seatsPath, "utf8")) as SeatsConfig;
+      seatsConfig = { ...rawConfig, arbiter: resolveArbiterOverride(values.arbiter, rawConfig) };
+      await checkT3(root);
+    }
     const parsedMethods = (values.methods ?? "solo,council,tribunal")
       .split(",")
       .map((m) => m.trim().toLowerCase())
@@ -614,26 +739,40 @@ const main = async (): Promise<void> => {
           .filter(Boolean)
       : undefined;
 
-    const { benchDir, result } = await runBenchmarkSuite({
-      root,
-      caseName: name,
-      seatsConfig,
-      methods: parsedMethods as BenchmarkMethod[],
-      soloFilter,
-      preset: values.preset,
-      perspective: values.perspective,
-      roles: values.role,
-      assigns: values.assign,
-      pinRoles: values["pin-roles"],
-      shard: values.shard,
-      web: values.web,
-      failover: values.failover,
-      quick: values.quick,
-      noRubric: values["no-rubric"],
-      noVerify: values["no-verify"],
-      resume: values.resume,
-      note: (line) => console.log(`[bench] ${line}`),
+    const benchDir = experimentDirectory(root, name, calibration, values.resume, values.run);
+    const { result } = await withRecovery(benchDir, automatic, values["no-auto-resume"], async () => {
+      if (values.resume) {
+        seatsConfig = JSON.parse(readFileSync(join(benchDir, "routing.json"), "utf8")).contenders;
+        if (automatic) await checkOnWake();
+      }
+      return runBenchmarkSuite({
+        root, benchDir,
+        caseName: name,
+        seatsConfig,
+        calibration,
+        mode: values.mode,
+        routing: assessment,
+        methods: parsedMethods as BenchmarkMethod[],
+        soloFilter,
+        preset: values.preset,
+        perspective: values.perspective,
+        roles: values.role,
+        assigns: values.assign,
+        pinRoles: values["pin-roles"],
+        shard: values.shard,
+        web: values.web,
+        failover: values.failover,
+        quick: values.quick,
+        noRubric: values["no-rubric"],
+        noVerify: values["no-verify"],
+        resume: values.resume,
+        note: (line) => console.log(`[bench] ${line}`),
+      });
     });
+    if (calibration) {
+      console.log(`Calibration complete. ${benchDir}\nUse council router to inspect scores and recommendations.`);
+      return;
+    }
     console.log(
       `\nBenchmark "${result.title}" complete -> ${benchDir}\n` +
         `- Visual SVG Charts (publish with html_preview -> html_render): ${join(benchDir, "benchmark.html")}\n` +
@@ -645,6 +784,7 @@ const main = async (): Promise<void> => {
   }
   if (command === "self-improve") {
     return selfImprove({
+      noAutoResume: values["no-auto-resume"],
       focus: values.focus ?? "",
       web: !values["no-web"],
       failover: values.failover,
@@ -653,8 +793,12 @@ const main = async (): Promise<void> => {
       noRubric: values["no-rubric"],
     });
   }
-  if (name !== undefined && command === "start") {
+  if (name !== undefined && (command === "start" || command === "plan")) {
     return start(name, {
+      noAutoResume: values["no-auto-resume"],
+      requireAll: values["require-all"],
+      preview: command === "plan" || values["dry-run"],
+      routing: assessment,
       web: values.web,
       failover: values.failover,
       quick: values.quick,
@@ -671,9 +815,9 @@ const main = async (): Promise<void> => {
       assigns: values.assign,
     });
   }
-  if (name !== undefined && command === "resume") return resume(name);
+  if (name !== undefined && command === "resume") return resume(name, values.run, automatic, values["no-auto-resume"]);
   throw new Error(
-    `Usage: node bin/council.ts start <case> [--mode council|tribunal] [--preset <${Object.keys(PRESETS).join("|")}>] [--perspective "..."] [--role "Title::Lens::Mandate"] [--assign <seat>=<role>] [--pin-roles] [--arbiter <seatId>] [--seats-file <path>] [--shard] [--no-verify] [--web] [--failover] [--quick] [--no-rubric], or: benchmark <case> [--methods solo,council,tribunal] [--solo <seatIds>] [--resume], stats, doctor, self-improve [--focus "..."] [--no-web] [--failover] [--shard], resume <case>, presets, install-global, help`,
+    `Usage: node bin/council.ts start|plan <case> [--routing auto|fixed] [--difficulty low|medium|high] [--risk low|medium|high] [--responsibility low|medium|high] [--mode council|tribunal] [--preset <${Object.keys(PRESETS).join("|")}>] [--perspective "..."] [--role "Title::Lens::Mandate"] [--assign <seat>=<role>] [--pin-roles] [--arbiter <seatId>] [--seats-file <path>] [--shard] [--no-verify] [--web] [--failover] [--quick] [--no-rubric], or: router, calibrate <case> [--mode council|tribunal] [--resume], benchmark <case> [--methods solo,council,tribunal] [--solo <seatIds>] [--resume], stats, doctor, self-improve [--focus "..."] [--no-web] [--failover] [--shard], resume <case>, presets, install-global, help`,
   );
 };
 

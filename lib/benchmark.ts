@@ -6,13 +6,15 @@
 //  - Evaluates all final deliverables blindly (`Entry A..K`) across multiple independent model families.
 //  - Computes raw weighted scores, judge-bias-corrected scores, leave-same-family-out (`crossFamilyScore`) scores,
 //    standard deviations, quote-verified critical flaw rates, Copeland pairwise win-rate matrices, and Pareto efficiency.
+import { randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import * as XLSX from "xlsx";
 import { exportVerifiedArtifacts } from "./artifacts.ts";
 import { dossierDirOf } from "./briefs.ts";
 import { hold } from "./council.ts";
-import { buildDossier, readCase } from "./intake.ts";
+import { allowedTiers, type Observation, type Tier } from "./learning.ts";
+import { buildDossier, fingerprint, readCase } from "./intake.ts";
 import { parseAssignments, parseRoleSpec, resolvePresetId, resolveRoles } from "./presets.ts";
 import {
   cleanupIsolatedStage,
@@ -23,6 +25,7 @@ import {
   validateRoster,
   writeAtomic,
 } from "./runner.ts";
+import { routeModels, validateRouting, type Roster, type RoutingOptions } from "./routing.ts";
 import { each, list, object, PCT, TEXT, YES } from "./schema.ts";
 import type { Schema } from "./t3.ts";
 import {
@@ -948,7 +951,6 @@ export const exportBenchmarkFiles = (
   const csvDir = join(benchDir, "csv");
   mkdirSync(csvDir, { recursive: true });
 
-  writeAtomic(join(benchDir, "benchmark.json"), JSON.stringify(b, null, 2));
   writeAtomic(join(benchDir, "benchmark.md"), renderBenchmarkMarkdown(b));
   writeAtomic(join(benchDir, "benchmark.html"), renderBenchmarkHtml(b));
 
@@ -972,13 +974,45 @@ export const exportBenchmarkFiles = (
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([PHASE_CSV_HEADERS, ...allPhasesRows]), "Phases");
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([STEP_CSV_HEADERS, ...allStepsRows]), "Steps");
   writeFileSync(join(benchDir, "benchmark.xlsx"), XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Buffer);
+  writeAtomic(join(benchDir, "benchmark.json"), JSON.stringify(b, null, 2));
 };
+
+export function experimentDirectory(root: string, caseName: string, calibration: boolean, resume: boolean, selected?: string) {
+  const caseDir = join(root, "cases", caseName);
+  if (!resume && !existsSync(join(caseDir, "case.md"))) throw new Error("Write case.md first.");
+  const benchmarksRoot = join(caseDir, calibration ? "calibrations" : "benchmarks");
+  let stamp: string;
+  if (resume) {
+    const unfinished = existsSync(benchmarksRoot)
+      ? readdirSync(benchmarksRoot, { withFileTypes: true }).filter(d => d.isDirectory() && (!selected || selected === d.name)).map(d => d.name)
+          .filter((d) => existsSync(join(benchmarksRoot, d, "routing.json")) && !existsSync(join(benchmarksRoot, d, "benchmark.json")))
+          .sort()
+          .at(-1)
+      : undefined;
+    if (!unfinished) {
+      throw new Error(`No unfinished ${calibration ? "calibration" : "benchmark"} found for "${caseName}".`);
+    }
+    stamp = unfinished;
+  } else {
+    const now = new Date();
+    const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
+    stamp = `${local.slice(0, 10)}-${local.slice(11, 23).replaceAll(":", "").replace(".", "-")}`;
+  }
+  const dir = join(benchmarksRoot, stamp);
+  mkdirSync(benchmarksRoot, { recursive: true });
+  if (!resume) mkdirSync(dir);
+  return dir;
+}
 
 /** Run a full Solo vs. Classic Council vs. Adversarial Tribunal blind benchmark on `cases/<caseName>`. */
 export const runBenchmarkSuite = async ({
   root,
+  benchDir,
   caseName,
-  seatsConfig,
+  seatsConfig: configured,
+  routing = {},
+  calibration = false,
+  mode,
   methods = ["solo", "council", "tribunal"],
   soloFilter,
   preset,
@@ -997,7 +1031,11 @@ export const runBenchmarkSuite = async ({
 }: {
   root: string;
   caseName: string;
-  seatsConfig: { seats: Seat[]; arbiter?: Seat; fallbacks?: Seat[] };
+  benchDir: string;
+  seatsConfig: Roster;
+  routing?: RoutingOptions;
+  calibration?: boolean;
+  mode?: string;
   methods?: BenchmarkMethod[];
   soloFilter?: string[];
   preset?: string;
@@ -1016,50 +1054,97 @@ export const runBenchmarkSuite = async ({
 }): Promise<{ benchDir: string; result: BenchmarkResult }> => {
   const caseDir = join(root, "cases", caseName);
   const caseFile = join(caseDir, "case.md");
-  if (!existsSync(caseFile)) throw new Error(`Write ${caseFile} first. It holds the task.`);
-  validateRoster(seatsConfig);
+  if (!resume && !existsSync(caseFile)) throw new Error(`Write ${caseFile} first. It holds the task.`);
+  validateRoster(configured);
+  validateRouting(routing, configured);
 
-  const parsed = readCase(readFileSync(caseFile, "utf8"));
+  const startedAtIso = new Date().toISOString();
+  const stamp = basename(benchDir);
+  const benchmarkId = `${caseName}/${calibration ? "cal" : "bench"}-${stamp}`;
+
+  // Build dossier ONCE (or read locked contextId when resuming) and clone into contenders without re-extracting PDFs/Excels!
+  const masterDossier = join(benchDir, "dossier");
+  let contextId: string;
+  if (resume) {
+    const idxText = readFileSync(join(masterDossier, "INDEX.md"), "utf8");
+    const m = /Context ID:\s*(\S+)/.exec(idxText);
+    if (!m) throw new Error(`Corrupt INDEX.md in ${masterDossier}`);
+    contextId = m[1];
+    if (contextId !== fingerprint(masterDossier)) throw new Error("Benchmark dossier changed. Start a new experiment.");
+  } else {
+    contextId = (await buildDossier(caseDir, masterDossier)).contextId;
+  }
+
+  const parsed = readCase(readFileSync(join(masterDossier, "case.md"), "utf8"));
+  const planPath = join(benchDir, "routing.json");
+  const saved = resume && existsSync(planPath) ? JSON.parse(readFileSync(planPath, "utf8")) : undefined;
+  if (saved?.settings) {
+    ({ methods, soloFilter, preset, perspective, roles, assigns, pinRoles, shard, web, failover, quick, noVerify, noRubric } = saved.settings);
+  } else if (calibration) {
+    const selected = mode ?? parsed.mode ?? "council";
+    if (selected !== "tribunal" && selected !== "council") throw new Error("Calibration mode must be council or tribunal.");
+    if (failover || noVerify || quick || noRubric || routing.routing || web) {
+      throw new Error("Calibration needs fixed participants, full review and frozen sources. Omit --failover, --quick, --no-verify, --no-rubric, --web and --routing.");
+    }
+    methods = [selected];
+  }
+  pinRoles ||= !!parsed.pinRoles;
+  shard ||= !!parsed.shard;
   const effectivePreset = resolvePresetId(preset ?? parsed.preset);
   const effectivePerspective = perspective ?? parsed.perspective;
   const cliRoles = roles.map((r, i) => parseRoleSpec(r, i));
   const customRoles = cliRoles.length > 0 ? cliRoles : parsed.customRoles;
   const assignments = { ...parsed.assignments, ...(assigns.length > 0 ? parseAssignments(assigns) : {}) };
 
-  const startedAtIso = new Date().toISOString();
-  const benchmarksRoot = join(caseDir, "benchmarks");
-  let stamp: string;
-  if (resume) {
-    const unfinished = existsSync(benchmarksRoot)
-      ? readdirSync(benchmarksRoot)
-          .filter((d) => existsSync(join(benchmarksRoot, d, "dossier")) && !existsSync(join(benchmarksRoot, d, "benchmark.json")))
-          .sort()
-          .at(-1)
-      : undefined;
-    if (!unfinished) {
-      throw new Error(`No unfinished benchmark found for "${caseName}".`);
+  // Lock contenders and judges before the first call so resume cannot mix model assignments.
+  const createPlan = () => {
+    const settings = { methods, soloFilter, preset, perspective, roles, assigns, pinRoles, shard, web, failover, quick, noRubric, noVerify };
+    const resolve = (tribunal: boolean, tier?: Tier) => routeModels({
+      seats: configured.seats, arbiter: tribunal ? configured.arbiter : undefined,
+      fallbacks: failover ? configured.fallbacks : undefined,
+    }, masterDossier, { ...routing, routing: calibration ? "auto" : routing.routing ?? "fixed" }, {
+      root, excludeContext: contextId, calibration: tier, tribunal, preset: effectivePreset, web, shard,
+      settings: { judge: configured.arbiter, customRoles, assignments, pinRoles, perspective: effectivePerspective, quick, noVerify, noRubric },
+      instructions: [effectivePerspective, ...roles, ...assigns].join("\n"),
+    });
+    const contenders = resolve(methods.includes("tribunal"));
+    const judges = [...configured.seats];
+    const judge = configured.arbiter;
+    if (judge && !judges.some(j => inferModelFamily(j) === inferModelFamily(judge))) judges.push(judge);
+    const panels: { mode: "council" | "tribunal"; roster: typeof contenders; tier?: Tier }[] = [];
+    if (calibration) {
+      const tiers = allowedTiers(contenders.decision);
+      if (tiers.length < 2) throw new Error("Protected task. No lower-tier experiments allowed. Use a normal premium run.");
+      if (new Set(judges.map(inferModelFamily).filter(f => f !== "other")).size < 2)
+        throw new Error("Calibration needs judges from at least two known families.");
+      const panelMode = methods.includes("tribunal") ? "tribunal" : "council";
+      const distinct = new Set<string>();
+      for (const tier of tiers) {
+        const roster = resolve(panelMode === "tribunal", tier);
+        const key = JSON.stringify([...roster.seats, roster.arbiter].map(s => [s?.model, s?.options]));
+        if (distinct.has(key)) throw new Error("Calibration needs distinct model or effort profiles for each eligible tier.");
+        distinct.add(key);
+        panels.push({ mode: panelMode, roster, tier });
+      }
+    } else {
+      if (methods.includes("council")) panels.push({ mode: "council", roster: resolve(false) });
+      if (methods.includes("tribunal")) panels.push({ mode: "tribunal", roster: contenders });
     }
-    stamp = unfinished;
-  } else {
-    const now = new Date();
-    const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
-    stamp = `${local.slice(0, 10)}-${local.slice(11, 19).replaceAll(":", "")}`;
+    return { contenders, judges, panels, settings, seeds: { aliasSeed: randomUUID(), roleSeed: randomUUID() } };
+  };
+  let plan: ReturnType<typeof createPlan>;
+  try {
+    plan = saved ?? createPlan();
+  } catch (error) {
+    // Discard only this invocation's rejected trial before any provider runs.
+    if (!resume && calibration) cleanupIsolatedStage(benchDir);
+    throw error;
   }
-  const benchmarkId = `${caseName}/bench-${stamp}`;
-  const benchDir = join(benchmarksRoot, stamp);
-  mkdirSync(benchDir, { recursive: true });
-
-  // Build dossier ONCE (or read locked contextId when resuming) and clone into contenders without re-extracting PDFs/Excels!
-  const masterDossier = join(benchDir, "dossier");
-  let contextId: string;
-  if (resume && existsSync(join(masterDossier, "INDEX.md"))) {
-    const idxText = readFileSync(join(masterDossier, "INDEX.md"), "utf8");
-    const m = /Context ID:\s*(\S+)/.exec(idxText);
-    if (!m) throw new Error(`Corrupt INDEX.md in ${masterDossier}`);
-    contextId = m[1];
-  } else {
-    contextId = (await buildDossier(caseDir, masterDossier)).contextId;
-  }
+  validateRoster(plan.contenders);
+  if (!saved) writeAtomic(planPath, JSON.stringify(plan, null, 2));
+  const { contenders: seatsConfig, judges: judgePool } = plan;
+  note(calibration ? `Blind calibration of ${plan.panels.map(p => p.tier).join(", ")}` :
+    `Routing (${seatsConfig.decision.policy}): ${seatsConfig.decision.choices.map(c => c.id + "=" + c.model).join(", ")}`);
 
   const cloneDossierInto = (cDir: string): void => {
     const target = join(cDir, "dossier");
@@ -1098,6 +1183,7 @@ export const runBenchmarkSuite = async ({
       const stageDir = prepareIsolatedStage(cDir);
       const state = loadOrCreateState(cDir, [seat]);
       const soloRun: Run = {
+        routing: seatsConfig.decision,
         id: `${benchmarkId}/${cId}`,
         title: parsed.title,
         root,
@@ -1161,167 +1247,55 @@ export const runBenchmarkSuite = async ({
     }
   }
 
-  // 2. Classic Council Contender
-  if (methods.includes("council")) {
-    const cId = "classic-council";
+  // Identical execution path for a normal benchmark and every tier of a matched experiment.
+  const panels = plan.panels ?? methods.filter(m => m !== "solo").map(mode => ({ mode, roster: seatsConfig }));
+  for (const { mode: panelMode, roster, tier } of panels) {
+    const tribunal = panelMode === "tribunal";
+    const cId = tier ?? (tribunal ? "adversarial-tribunal" : "classic-council");
     const cDir = join(benchDir, "contenders", cId);
     mkdirSync(cDir, { recursive: true });
+    let res: AnyResult;
+    let telemetry: RunTelemetry;
     if (resume && existsSync(join(cDir, "result.json")) && existsSync(join(cDir, "telemetry.json"))) {
-      const savedRes = JSON.parse(readFileSync(join(cDir, "result.json"), "utf8")) as AnyResult;
-      const allKnown = [...seatsConfig.seats, ...(seatsConfig.fallbacks ?? [])];
-      const winnerSeat = savedRes.mode !== "tribunal" ? allKnown.find((s) => s.id === savedRes.winner) : undefined;
-      const families = new Set(seatsConfig.seats.map(inferModelFamily));
-      contenderRecords.push({
-        contenderId: cId,
-        label: "Classic Council",
-        method: "council",
-        primaryFamily: families.size === 1 ? [...families][0] : "multi",
-        proseAuthorFamily:
-          savedRes.mode !== "tribunal" && !savedRes.tied && winnerSeat ? inferModelFamily(winnerSeat) : "tie",
-        modelCount: seatsConfig.seats.length,
-        answer: savedRes.answer,
-        telemetry: JSON.parse(readFileSync(join(cDir, "telemetry.json"), "utf8")) as RunTelemetry,
-        runDir: cDir,
-      });
+      res = JSON.parse(readFileSync(join(cDir, "result.json"), "utf8"));
+      telemetry = JSON.parse(readFileSync(join(cDir, "telemetry.json"), "utf8"));
     } else {
       cloneDossierInto(cDir);
-      const stageDir = prepareIsolatedStage(cDir);
-      const state = loadOrCreateState(cDir, seatsConfig.seats);
-      const resolvedRoles = resolveRoles(seatsConfig.seats, {
-        preset: effectivePreset,
-        customRoles,
-        assignments,
-        pinRoles,
-        force: false,
-        roleSeed: state.roleSeed,
+      if (fingerprint(join(cDir, "dossier")) !== contextId) throw new Error("Contender dossier changed.");
+      const state = loadOrCreateState(cDir, roster.seats, calibration ? plan.seeds : undefined);
+      const resolvedRoles = resolveRoles(roster.seats, {
+        preset: effectivePreset, customRoles, assignments, pinRoles, force: tribunal, roleSeed: state.roleSeed,
       });
-      const councilRun: Run = {
-        id: `${benchmarkId}/${cId}`,
-        title: parsed.title,
-        root,
-        dir: cDir,
-        stageDir,
-        contextId,
-        seats: seatsConfig.seats,
-        criteria: parsed.criteria,
-        web,
-        ...(effectivePreset ? { preset: effectivePreset } : {}),
-        ...(effectivePerspective ? { perspective: effectivePerspective } : {}),
-        ...(resolvedRoles ? { roles: resolvedRoles } : {}),
-        ...(failover && seatsConfig.fallbacks ? { fallbacks: seatsConfig.fallbacks, failover: true } : {}),
-        ...(quick ? { quick: true } : {}),
-      };
-      const tools = createCliTools({ root, run: councilRun, state, note });
+      const stageDir = prepareIsolatedStage(cDir);
       try {
-        const res = await hold(councilRun, tools);
-        const telemetry = compileRunTelemetry(councilRun, tools.telemetry!.snapshot(), res, "council");
+        const run: Run = {
+          routing: roster.decision, requireAll: true, id: `${benchmarkId}/${cId}`, title: parsed.title,
+          root, dir: cDir, stageDir, contextId, mode: panelMode, seats: roster.seats, criteria: parsed.criteria,
+          web, preset: effectivePreset, perspective: effectivePerspective, roles: resolvedRoles,
+          arbiter: tribunal ? roster.arbiter : undefined, fallbacks: roster.fallbacks, failover, quick, shard, noRubric, noVerify,
+        };
+        const tools = createCliTools({ root, run, state, note });
+        res = tribunal ? await holdTribunal(run, tools) : await hold(run, tools);
+        telemetry = compileRunTelemetry(run, tools.telemetry!.snapshot(), res, panelMode);
         res.telemetry = telemetry;
         res.artifacts = exportRunTelemetryFiles(cDir, telemetry, exportVerifiedArtifacts(cDir, parsed.title, res.answer));
         writeAtomic(join(cDir, "answer.md"), `${res.answer.trim()}\n`);
         writeAtomic(join(cDir, "result.json"), JSON.stringify(res, null, 2));
-        const allKnown = [...seatsConfig.seats, ...(seatsConfig.fallbacks ?? [])];
-        const winnerSeat = allKnown.find((s) => s.id === res.winner);
-        const families = new Set(seatsConfig.seats.map(inferModelFamily));
-        contenderRecords.push({
-          contenderId: cId,
-          label: "Classic Council",
-          method: "council",
-          primaryFamily: families.size === 1 ? [...families][0] : "multi",
-          proseAuthorFamily: !res.tied && winnerSeat ? inferModelFamily(winnerSeat) : "tie",
-          modelCount: seatsConfig.seats.length,
-          answer: res.answer,
-          telemetry,
-          runDir: cDir,
-        });
       } finally {
         cleanupIsolatedStage(stageDir);
       }
     }
-  }
-
-  // 3. Adversarial Tribunal Contender
-  if (methods.includes("tribunal")) {
-    const cId = "adversarial-tribunal";
-    const cDir = join(benchDir, "contenders", cId);
-    mkdirSync(cDir, { recursive: true });
-    if (resume && existsSync(join(cDir, "result.json")) && existsSync(join(cDir, "telemetry.json"))) {
-      const savedRes = JSON.parse(readFileSync(join(cDir, "result.json"), "utf8")) as AnyResult;
-      const allKnown = [...seatsConfig.seats, ...(seatsConfig.fallbacks ?? []), ...(seatsConfig.arbiter ? [seatsConfig.arbiter] : [])];
-      const arbSeat = savedRes.mode === "tribunal" ? allKnown.find((s) => s.id === savedRes.arbiter.id) : undefined;
-      const families = new Set(
-        [...seatsConfig.seats, ...(seatsConfig.arbiter ? [seatsConfig.arbiter] : [])].map(inferModelFamily),
-      );
-      contenderRecords.push({
-        contenderId: cId,
-        label: `Tribunal (${effectivePreset ?? "custom"})`,
-        method: "tribunal",
-        primaryFamily: families.size === 1 ? [...families][0] : "multi",
-        proseAuthorFamily: arbSeat ? inferModelFamily(arbSeat) : "tie",
-        modelCount: seatsConfig.seats.length + (seatsConfig.arbiter ? 1 : 0),
-        answer: savedRes.answer,
-        telemetry: JSON.parse(readFileSync(join(cDir, "telemetry.json"), "utf8")) as RunTelemetry,
-        runDir: cDir,
-      });
-    } else {
-      cloneDossierInto(cDir);
-      const stageDir = prepareIsolatedStage(cDir);
-      const state = loadOrCreateState(cDir, seatsConfig.seats);
-      const resolvedRoles = resolveRoles(seatsConfig.seats, {
-        preset: effectivePreset,
-        customRoles,
-        assignments,
-        pinRoles,
-        force: true,
-        roleSeed: state.roleSeed,
-      });
-      const tribunalRun: Run = {
-        id: `${benchmarkId}/${cId}`,
-        title: parsed.title,
-        root,
-        dir: cDir,
-        stageDir,
-        contextId,
-        mode: "tribunal",
-        seats: seatsConfig.seats,
-        criteria: parsed.criteria,
-        web,
-        ...(effectivePreset ? { preset: effectivePreset } : {}),
-        ...(effectivePerspective ? { perspective: effectivePerspective } : {}),
-        ...(resolvedRoles ? { roles: resolvedRoles } : {}),
-        ...(seatsConfig.arbiter ? { arbiter: seatsConfig.arbiter } : {}),
-        ...(failover && seatsConfig.fallbacks ? { fallbacks: seatsConfig.fallbacks, failover: true } : {}),
-        ...(shard ? { shard: true } : {}),
-        ...(noRubric ? { noRubric: true } : {}),
-        ...(noVerify ? { noVerify: true } : {}),
-      };
-      const tools = createCliTools({ root, run: tribunalRun, state, note });
-      try {
-        const res = await holdTribunal(tribunalRun, tools);
-        const telemetry = compileRunTelemetry(tribunalRun, tools.telemetry!.snapshot(), res, "tribunal");
-        res.telemetry = telemetry;
-        res.artifacts = exportRunTelemetryFiles(cDir, telemetry, exportVerifiedArtifacts(cDir, parsed.title, res.answer));
-        writeAtomic(join(cDir, "answer.md"), `${res.answer.trim()}\n`);
-        writeAtomic(join(cDir, "result.json"), JSON.stringify(res, null, 2));
-        const allKnown = [...seatsConfig.seats, ...(seatsConfig.fallbacks ?? []), ...(seatsConfig.arbiter ? [seatsConfig.arbiter] : [])];
-        const arbSeat = allKnown.find((s) => s.id === res.arbiter.id);
-        const families = new Set(
-          [...seatsConfig.seats, ...(seatsConfig.arbiter ? [seatsConfig.arbiter] : [])].map(inferModelFamily),
-        );
-        contenderRecords.push({
-          contenderId: cId,
-          label: `Tribunal (${effectivePreset ?? "custom"})`,
-          method: "tribunal",
-          primaryFamily: families.size === 1 ? [...families][0] : "multi",
-          proseAuthorFamily: arbSeat ? inferModelFamily(arbSeat) : "tie",
-          modelCount: seatsConfig.seats.length + (seatsConfig.arbiter ? 1 : 0),
-          answer: res.answer,
-          telemetry,
-          runDir: cDir,
-        });
-      } finally {
-        cleanupIsolatedStage(stageDir);
-      }
-    }
+    const members = [...roster.seats, ...(tribunal && roster.arbiter ? [roster.arbiter] : [])];
+    const authorId = res.mode === "tribunal" ? res.arbiter.id : res.tied ? undefined : res.winner;
+    const author = [...members, ...(roster.fallbacks ?? [])].find(s => s.id === authorId);
+    const families = new Set(members.map(inferModelFamily));
+    contenderRecords.push({
+      contenderId: cId, method: panelMode,
+      label: tier ? `${panelMode} · ${tier}` : tribunal ? `Tribunal (${effectivePreset ?? "custom"})` : "Classic Council",
+      primaryFamily: families.size === 1 ? [...families][0] : "multi",
+      proseAuthorFamily: author ? inferModelFamily(author) : "tie",
+      modelCount: members.length, answer: res.answer, telemetry, runDir: cDir,
+    });
   }
 
   if (contenderRecords.length < 2) {
@@ -1330,7 +1304,7 @@ export const runBenchmarkSuite = async ({
 
   // 4. Multi-Family Blind Head-to-Head Judging Panel
   const judgeStage = prepareIsolatedStage(benchDir);
-  const judgeState = loadOrCreateState(benchDir, seatsConfig.seats);
+  const judgeState = loadOrCreateState(benchDir, judgePool);
   const judgeRunObj: Run = {
     id: `${benchmarkId}/judges`,
     title: `Benchmark Judge · ${parsed.title}`,
@@ -1338,20 +1312,12 @@ export const runBenchmarkSuite = async ({
     dir: benchDir,
     stageDir: judgeStage,
     contextId,
-    seats: seatsConfig.seats,
+    seats: judgePool,
     criteria: parsed.criteria,
     web: false,
   };
   const judgeTools = createCliTools({ root, run: judgeRunObj, state: judgeState, note });
   const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(0, contenderRecords.length).split("");
-
-  const judgePool: Seat[] = [...seatsConfig.seats];
-  if (
-    seatsConfig.arbiter &&
-    !judgePool.some((j) => inferModelFamily(j) === inferModelFamily(seatsConfig.arbiter!))
-  ) {
-    judgePool.push(seatsConfig.arbiter);
-  }
 
   try {
     const judgeSettled = await Promise.allSettled(
@@ -1384,8 +1350,9 @@ export const runBenchmarkSuite = async ({
       .filter((r): r is PromiseFulfilledResult<{ judge: Seat; letterToContenderId: Record<string, string>; filing: BlindJudgeFiling }> => r.status === "fulfilled")
       .map((r) => r.value);
 
-    if (judgeRuns.length === 0) {
-      throw new Error("All benchmark judges failed to complete blind scoring.");
+    if (judgeRuns.length !== judgePool.length) {
+      const failures = judgeSettled.flatMap((r, i) => r.status === "rejected" ? [judgePool[i].id + " — " + String(r.reason)] : []);
+      throw new Error("Blind judging incomplete. " + failures.join(" | "));
     }
 
     const result = computeBenchmarkStats({
@@ -1400,6 +1367,21 @@ export const runBenchmarkSuite = async ({
       contenders: contenderRecords,
       judgeRuns,
     });
+    if (calibration) {
+      const sample: Observation = {
+        segment: plan.panels[0].roster.decision.evidence!.segment,
+        contextId, completedAt: result.endedAtIso, judgeFamilies: judgePool.map(inferModelFamily), results: {},
+      };
+      for (const c of result.contenders) {
+        const ratings = result.judgments.filter(j => j.contenderId === c.contenderId);
+        sample.results[c.contenderId as Tier] = {
+          score: c.rawMeanScore, correctness: c.meanCorrectness,
+          critical: ratings.reduce((sum, j) => sum + j.criticalFlawsTotal, 0),
+          seconds: c.wallClockSec, estimatedTokens: c.estTotalTokens,
+        };
+      }
+      writeAtomic(join(benchDir, "observation.json"), JSON.stringify(sample, null, 2));
+    }
     exportBenchmarkFiles(benchDir, result, contenderRecords);
     return { benchDir, result };
   } finally {

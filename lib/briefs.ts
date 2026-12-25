@@ -28,7 +28,7 @@ const roleBlock = (role?: RoleSpec, perspective?: string): string => {
 
 export const answer = (run: Run, role?: RoleSpec): string => `[council seat]
 
-Three AIs from different companies are doing the same task, and you are one of them. For now you work alone. Then each of you rates the others' answers, criticises them, and improves its own. The best answer goes to the user.${roleBlock(role, run.perspective)}
+You are one of ${run.seats.length} independent reviewers assigned the same task. For now you work alone. Then each of you rates the others' answers, criticises them, and improves its own. The best answer goes to the user.${roleBlock(role, run.perspective)}
 # The task
 
 Everything is in \`${dossierDirOf(run)}\`. Open INDEX.md first, then read every file it lists to the end. case.md holds the task. The others have exactly the same files. Open nothing outside that folder: it could hold earlier answers.
@@ -106,8 +106,8 @@ First deal with every criticism:
 Then write the best answer you can now.
 
 - Hold your position where it survived, and change it where they showed that it is wrong. That others see it differently is not a reason by itself.
-- Take what is better in their answers, but only what you have checked yourself. A mistake that one of you makes must not end up in all three. Look at the serious problems found in them first.
-- Do not average the three of you: a mix of positions is worse than any one of them.
+- Take what is better in their answers, but only what you have checked yourself. A mistake that one of you makes must not spread to every draft. Look at the serious problems found in them first.
+- Do not average the drafts: a mix of positions is worse than any one of them.
 - Hand in the whole answer again, ready for the user, not a list of edits. Do not mention the criticisms, the others or an earlier version in it.
 
 Submit:
@@ -344,9 +344,9 @@ export const deliver = (
 2. Read ${dir}/result.md. Then tell the user, in under 120 words: the answer in a sentence or two, whose it is and whether it was close, and what is still disputed or worth checking. The page has the rest, so do not repeat it. If the answer is a text they will want to copy, link ${dir}/answer.md.${filesNote}`;
 };
 
-export const failed = (title: string, reason: string, command: string): string => `The council on "${title}" stopped without a result.
+export const failed = (title: string, reason: string): string => `The council on "${title}" stopped without a result.
 
 What happened: ${reason}
 
-Tell the user in plain words what went wrong and what would fix it. Once it is fixed, this carries on from where it stopped, without repeating anything: ${command}
+Tell the user what happened and when Council can resume. Check the retry queue before considering a manual restart.
 Do not do the task yourself in its place.`;

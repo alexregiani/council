@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import * as briefs from "./briefs.ts";
 import { fingerprint } from "./intake.ts";
 import { ask as askT3, type Schema, type Submission } from "./t3.ts";
@@ -167,6 +168,14 @@ export const createCliTools = ({
   const kept = (step: string) => join(dir, "steps", `${step}.json`);
   const telemetry = new TelemetryRecorder(dir, join(dir, "dossier"), writeAtomic);
 
+  // Restored conversations may reference a staging directory removed on the previous exit.
+  const restored = new Set<string>();
+  const refreshScope = (brief: string, thread?: string) => {
+    if (!thread || !restored.delete(thread) || !run.stageDir) return brief;
+    return brief + "\n\nThis run resumed. The same locked dossier is now at `" + join(run.stageDir, "dossier") +
+      "`. Use the current paths instead of any earlier temporary paths.";
+  };
+
   const askDirect = async <A>(
     step: string,
     seat: Seat,
@@ -177,8 +186,10 @@ export const createCliTools = ({
     if (existsSync(kept(step))) {
       const was = JSON.parse(readFileSync(kept(step), "utf8")) as Submission<A> | { failed: string };
       if ("failed" in was) throw new Error(was.failed);
+      restored.add(was.thread);
       return was;
     }
+    brief = refreshScope(brief, thread);
     note(`${step} starts`);
     const began = Date.now();
     try {
@@ -236,8 +247,10 @@ export const createCliTools = ({
     if (existsSync(kept(step))) {
       const was = JSON.parse(readFileSync(kept(step), "utf8")) as Submission<A> | { failed: string };
       if ("failed" in was) throw new Error(was.failed);
+      restored.add(was.thread);
       return was;
     }
+    brief = refreshScope(brief, thread);
     note(`${step} starts`);
     const began = Date.now();
     let attempts = 1;
@@ -414,6 +427,17 @@ export type SessionRunner = {
   }) => Promise<{ seat: Seat; value: A }>;
 };
 
+export const highStakes = (run: Pick<Run, "routing" | "preset">): boolean =>
+  run.routing?.risk === "high" || run.routing?.responsibility === "high" ||
+  ["lawyers", "accountants", "cross-border", "proposal", "devops", "rescue"].includes(run.preset ?? "");
+
+export const requireAll = (run: Pick<Run, "routing" | "preset" | "requireAll">): boolean => highStakes(run) || run.requireAll === true;
+
+// On high-stakes work only another explicitly configured account with identical settings can fill a slot.
+const equivalentBackup = (original: Seat, candidate: Seat): boolean =>
+  original.instance !== candidate.instance && original.model === candidate.model &&
+  isDeepStrictEqual(original.options, candidate.options);
+
 export const createSessionRunner = (
   run: Run,
   tools: Tools,
@@ -489,6 +513,8 @@ export const createSessionRunner = (
     for (const candidate of run.fallbacks ?? []) {
       if (state.triedBackups.includes(candidate.id)) continue;
       if (occupied.has(candidate.id)) continue;
+      const original = allSeatsById.get(state.slots[slotIdx].originalSeatId)!;
+      if (highStakes(run) && !equivalentBackup(original, candidate)) continue;
       state.triedBackups.push(candidate.id);
       const slot = state.slots[slotIdx];
       slot.activeSeatId = candidate.id;
@@ -522,7 +548,7 @@ export const createSessionRunner = (
     const scheduledIds = new Set(targets.map((s) => s.id));
     const given: Record<string, A> = {};
     const gone: { seat: string; reason: string }[] = [];
-    const failedScheduled = new Set<string>();
+    const unfilled: string[] = [];
 
     await Promise.all(
       targets.map(async (seat) => {
@@ -533,10 +559,10 @@ export const createSessionRunner = (
         } catch (error) {
           const primaryReason = (error as Error).message;
           gone.push({ seat: seat.id, reason: primaryReason });
-          failedScheduled.add(seat.id);
+          let resolved = false;
 
           if (allowFailover && run.failover && slotIdx >= 0) {
-            let resolved = false;
+            const priorSlot = { ...state.slots[slotIdx] };
             while (!resolved) {
               const backup = claimNextBackup(slotIdx, primaryReason);
               if (!backup) break;
@@ -554,10 +580,21 @@ export const createSessionRunner = (
                 gone.push({ seat: backup.id, reason: (backupErr as Error).message });
               }
             }
+            // A failed backup must not permanently displace the original seat on resume.
+            if (!resolved) {
+              state.slots[slotIdx] = priorSlot;
+              persistState();
+            }
           }
+          if (!resolved) unfilled.push(seat.id);
         }
       }),
     );
+
+    // Wait for every sibling to checkpoint first. Never cache a required failure as a permanent drop.
+    if (unfilled.length && requireAll(run)) {
+      throw new Error(`Required reviewers unavailable in ${name}: ${gone.map(g => g.seat + " — " + g.reason).join(" | ")}`);
+    }
 
     // Rebuild surviving seats strictly in slot order (preserving unscheduled healthy seats!).
     const surviving: Seat[] = [];
@@ -614,6 +651,7 @@ export const createSessionRunner = (
 
     if (run.failover && run.fallbacks) {
       const backups = run.fallbacks
+        .filter((f) => !highStakes(run) || equivalentBackup(primaryArbiter, f))
         .filter((f) => !activeSeatIds.has(f.id) && !orderedCandidates.some((c) => c.id === f.id))
         .sort((a, b) => {
           const score = (s: Seat) =>
@@ -632,10 +670,13 @@ export const createSessionRunner = (
         const value = await get<A>("4-arbiter", candidate, brief, schema, flaw, null);
         return { seat: candidate, value };
       } catch (error) {
-        lastError = error;
-        if (!run.failover) throw error;
+        lastError = new Error(`Arbiter ${candidate.id} (${candidate.model}): ${(error as Error).message}`);
+        if (!run.failover) throw lastError;
       }
     }
+    // No judgment was saved. Prefer the original arbiter again after a reset.
+    delete state.effectiveArbiterId;
+    persistState();
     throw lastError instanceof Error ? lastError : new Error("Arbiter failed.");
   };
 

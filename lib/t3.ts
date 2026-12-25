@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { limitKind } from "./availability.ts";
 import { nobody, resume } from "./briefs.ts";
 import type { Seat } from "./types.ts";
 
@@ -99,6 +100,8 @@ export const ask = async <A>(
   try {
     let turn = thread === undefined ? await start() : await send(thread, brief);
     for (let more = 0; turn.status !== "completed" || turn.output === undefined; more++) {
+      // Never spend two more turns asking an exhausted account to continue.
+      if (turn.error && limitKind(turn.error)) throw new Error(turn.error);
       if (turn.status === "interrupted" || turn.status === "cancelled") throw new Error("someone stopped it.");
       if (more === 2) throw new Error(turn.error ?? "it ended its turn twice without a result.");
       turn = await send(turn.threadId, turn.status === "waiting" ? nobody : resume);

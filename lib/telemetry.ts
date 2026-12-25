@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as XLSX from "xlsx";
+import { limitKind } from "./availability.ts";
 import { dossierDirOf } from "./briefs.ts";
 import type {
   AnyResult,
@@ -22,6 +23,7 @@ import type {
 
 export const inferModelFamily = (seat: Pick<Seat, "model" | "instance">): ModelFamily => {
   const s = `${seat.instance} ${seat.model}`.toLowerCase();
+  if (/\b(grok|xai)\b/.test(s)) return "xai";
   if (s.includes("claude") || s.includes("anthropic")) return "anthropic";
   if (s.includes("gpt") || s.includes("codex") || s.includes("openai") || /\bo[134]\b/.test(s)) return "openai";
   if (s.includes("gemini") || s.includes("antigravity") || s.includes("google")) return "google";
@@ -295,10 +297,17 @@ export const compileRunTelemetry = (
 
   const steps: StepTelemetry[] = orderedRaw.map((r, idx) => {
     const { phaseIndex, phaseName } = parseStepPhase(r.step);
+    const plan = run.routing;
+    const options = [...run.seats, ...(run.fallbacks ?? []), run.arbiter].find(s => s?.id === r.seatId)?.options;
     const durationMs = Math.max(1, r.endedAtMs - r.startedAtMs);
     const estInputTokens = Math.ceil(r.effectiveInputChars / 4);
     const estOutputTokens = Math.ceil(r.outputChars / 4);
     return {
+      routing: plan && {
+        source: plan.source, cases: plan.evidence?.cases, policy: plan.policy, risk: plan.risk, difficulty: plan.difficulty, responsibility: plan.responsibility,
+        tier: plan.choices.find(c => c.id === r.seatId && c.model === r.model)?.tier,
+        effort: options?.reasoningEffort ?? options?.effort ?? options?.thought_level,
+      },
       runId: run.id,
       caseName,
       mode,
@@ -523,6 +532,7 @@ export const compileRunTelemetry = (
   const words = deliverableText.trim() === "" ? 0 : deliverableText.trim().split(/\s+/).length;
 
   return {
+    routing: run.routing,
     runId: run.id,
     caseName,
     mode,
@@ -607,6 +617,8 @@ export const STEP_CSV_HEADERS = [
   "output_chars_per_sec",
   "thread_items_delta",
   "thread_id",
+  "limit_kind", "routing_source", "matched_dossiers",
+  "routing_policy", "difficulty", "risk", "responsibility", "model_tier", "requested_effort",
 ];
 
 export const stepToRow = (s: StepTelemetry): (string | number | boolean | null)[] => [
@@ -643,6 +655,9 @@ export const stepToRow = (s: StepTelemetry): (string | number | boolean | null)[
   s.outputCharsPerSec,
   s.threadItemsDelta ?? null,
   s.threadId ?? null,
+  s.error ? limitKind(s.error) ?? null : null, s.routing?.source ?? null, s.routing?.cases ?? null,
+  s.routing?.policy ?? null, s.routing?.difficulty ?? null, s.routing?.risk ?? null,
+  s.routing?.responsibility ?? null, s.routing?.tier ?? null, s.routing?.effort ?? null,
 ];
 
 export const PHASE_CSV_HEADERS = [

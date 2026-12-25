@@ -10,7 +10,7 @@ import * as briefs from "./briefs.ts";
 import * as papers from "./papers.ts";
 import { agreed, decide, doubters, total } from "./rating.ts";
 import { auditCouncilRigor } from "./rigor.ts";
-import { createSessionRunner, type Tools } from "./runner.ts";
+import { createSessionRunner, requireAll, type Tools } from "./runner.ts";
 import { each, list, object, oneOf, TEXT, YES } from "./schema.ts";
 import type { Schema } from "./t3.ts";
 import { shuffle } from "./text.ts";
@@ -219,6 +219,7 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
   } else {
     const serious = against(winner, finalRound).filter((problem) => problem.serious);
     if (serious.length > 0) {
+      let checked = false;
       try {
         const author = runner.allSeatsById.get(winner)!;
         const fixed = await runner.get<Improved>(
@@ -230,6 +231,7 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
         );
         const dealt = answered(serious, fixed.replies);
         const check = tools.paper("6-confirm", papers.last(fixed.answer, dealt, answer));
+        const failures: string[] = [];
         const said = await Promise.all(
           runner
             .activeSeats()
@@ -238,14 +240,17 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
               try {
                 return [{ from: seat.id, ...(await runner.get<Verdict>(`6-confirm-${seat.id}`, seat, briefs.confirm(check), verdict(serious))) }];
               } catch (error) {
+                failures.push(seat.id + " — " + (error as Error).message);
                 runner.absent.push({ seat: seat.id, reason: (error as Error).message });
                 return [];
               }
             }),
         );
+        if (failures.length && requireAll(run)) throw new Error("Confirmation incomplete. " + failures.join(" | "));
         const verdicts = said.flat();
         const broken = verdicts.filter((each) => each.broken.trim() !== "");
         if (verdicts.length === 0) throw new Error("nobody was left to check the correction.");
+        checked = true;
         if (verdicts.filter(({ send }) => send === "earlier").length > verdicts.length / 2) {
           throw new Error(["the correction did more harm than good.", ...broken.map((each) => each.broken)].join(" "));
         }
@@ -257,6 +262,7 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
         ];
         ({ answer, unsure } = fixed);
       } catch (error) {
+        if (!checked && requireAll(run)) throw error;
         // The answer goes out as it was rated, together with what is still wrong with it.
         disputed = serious.map(({ from, problem }) => ({ from, problem, reply: "", why: `This was not corrected: ${(error as Error).message}` }));
       }
