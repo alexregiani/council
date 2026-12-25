@@ -45,12 +45,13 @@ const showPresets = (): void => {
 const GROUP_LABELS: Record<PresetGroup, string> = {
   core: "Core Domain Panels",
   delivery: "Product & Engineering Delivery Panels",
-  studio: "Studio Deal, Operations & Brand Panels",
+  growth: "Growth, Advertising, Copywriting & Design Panels",
+  studio: "Studio Deal, Operations & Governance Panels",
   meta: "Meta & Custom Panels",
 };
 
 const showHelp = (): void => {
-  const groups: PresetGroup[] = ["core", "delivery", "studio", "meta"];
+  const groups: PresetGroup[] = ["core", "delivery", "growth", "studio", "meta"];
   const presetSections = groups
     .map((g) => {
       const items = Object.values(PRESETS).filter((p) => p.group === g);
@@ -102,11 +103,12 @@ EXPORTED OUTPUTS (in cases/<name>/runs/<timestamp>/)
 
 EXAMPLES
   # In T3 Code: type "$council" + Enter for clickable choice cards, or "$council help" for this guide
+  council start launch-campaign --mode tribunal --preset agency --assign gpt=hunter --assign claude=copywriter --assign gemini=artdirector --failover
+  council start get-clients --mode tribunal --preset outbound --web --failover
+  council start landing-redesign --mode tribunal --preset design --failover
   council start deal-sow --mode tribunal --preset proposal --perspective "Software Studio" --failover
   council start client-app --mode tribunal --preset rescue --shard --failover
-  council start docs-sync --mode tribunal --preset consistency --shard --failover
   council start msa --mode tribunal --preset lawyers --perspective "Supplier" --failover
-  council start q4 --mode tribunal --preset accountants --assign gpt=forensic --assign claude=gaap --shard --failover
   council self-improve --failover --focus "Reduce latency"
 `);
 };

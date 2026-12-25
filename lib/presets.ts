@@ -2,7 +2,7 @@
 import { shuffle } from "./text.ts";
 import type { RoleSpec, Seat } from "./types.ts";
 
-export type PresetGroup = "core" | "delivery" | "studio" | "meta";
+export type PresetGroup = "core" | "delivery" | "growth" | "studio" | "meta";
 
 export type Preset = {
   id: string;
@@ -376,9 +376,117 @@ export const PRESETS: Record<string, Preset> = {
     ],
   },
 
+  agency: {
+    id: "agency",
+    group: "growth",
+    name: "Full-Stack Advertising, Copywriting, Design & Client-Hunting Agency",
+    domain: "B2B Demand Generation, Direct-Response Copywriting, Art Direction & Conversion Campaigns",
+    verificationHint:
+      "Evaluate every concept, line of copy, and visual layout against a busy, skeptical decision-maker with real budget: verify concrete proof points, 3-second mobile/feed stopping power, zero agency cliches, and a measurable path from impression to booked qualified call.",
+    defaultDeliverable:
+      "Complete Campaign & Client-Acquisition Pack: Sharp Offer & Positioning Angle, Channel & Buyer-Trigger Distribution Plan, Ready-to-Ship Direct-Response Copy (Landing Page / Ads / Social / Outreach), Section-by-Section Visual & Layout Art Direction, and 30-Day Conversion Experiment Plan with Kill Criteria.",
+    arbiterMandate:
+      "Synthesize an execution-ready campaign where targeting, copy, and visual design reinforce one unmistakable promise: cut generic awareness fluff, enforce concrete specificity and proof over adjectives, and optimize for qualified pipeline rather than vanity impressions.",
+    roles: [
+      {
+        key: "hunter",
+        title: "B2B Client-Hunter, Offer & Demand Strategist",
+        lens: "High-intent buyer triggers, ICP pain urgency, wedge offers / lead magnets, distribution channels (founder communities, investor/partner networks, targeted social, search, direct outbound), CAC/time-ROI, and attribution.",
+        falsificationMandate:
+          "Attack 'spray and pray' marketing, unfunded paid-ad burn, vague audiences, and passive 'post and hope' tactics; prove exactly who has urgent budget today, where to reach them, and why they will book a call.",
+      },
+      {
+        key: "copywriter",
+        title: "Direct-Response & Conversion Copywriter",
+        lens: "Scroll-stopping hooks and headlines, pain-proof-promise narrative structure, objection dismantling, concrete numbers/outcomes over buzzwords, voice authenticity, and low-friction Calls to Action.",
+        falsificationMandate:
+          "Tear apart bland corporate brochure prose, AI-sounding cliches ('seamless', 'empower', 'unlock'), buried leads, feature-dumping, and weak CTAs; rewrite every weak line into crisp, high-converting copy.",
+      },
+      {
+        key: "artdirector",
+        title: "Art Director, Visual Hierarchy & Conversion Layout Lead",
+        lens: "3-second visual hierarchy, editorial & brand distinctiveness, typography/color/contrast discipline, wireframe & fold architecture, proof placement, social/ad visual concepts, and mobile scannability.",
+        falsificationMandate:
+          "Reject walls of unformatted text, generic SaaS-template sameness, competing focal points, and decorative clutter that distracts from the message or breaks brand identity.",
+      },
+    ],
+  },
+
+  outbound: {
+    id: "outbound",
+    group: "growth",
+    name: "B2B Client Acquisition, Outbound Prospecting & Consultative Sales Tribunal",
+    domain: "Trigger-Based Prospecting, Cold Outreach Sequences, Partner Wedges & Triage-to-Close Sales",
+    verificationHint:
+      "Stress-test every targeting rule, outreach message, and sales script from the inbox of an overloaded founder or executive who deletes 50 sales pitches a day. Require falsifiable day-30/60/90 cohort metrics and denominators.",
+    defaultDeliverable:
+      "30/60/90-Day Client-Hunting Playbook: High-Intent Prospecting Signals & List Criteria, Partner/Investor Referral Wedge Scripts, Multi-Touch Cold Email & DM Sequences (with variants), Content-to-DM Playbook, and Consultative Triage & Objection-Handling Guide.",
+    arbiterMandate:
+      "Build a repeatable, dignified client-acquisition engine that wins high-ticket B2B deals without spam, desperation discounting, or unkept promises—grounded in real buying triggers, founder-to-founder candor, and strict qualification gates.",
+    roles: [
+      {
+        key: "prospecting",
+        title: "Trigger-Based ICP, Account-Hunting & Partner Wedge Scout",
+        lens: "Observable buying signals (recent funding, stalled hiring, launch bottlenecks, tech-stack migrations, security/reliability scares), account research workflows, investor/accelerator/advisor introducer wedges, and cohort conversion math.",
+        falsificationMandate:
+          "Expose lazy unsegmented lead lists, low-budget tire-kicker channels, and unmeasured outreach; prove which exact observable signals predict urgent budget and authority.",
+      },
+      {
+        key: "outreach",
+        title: "Cold Outreach, Founder DM & Social-Hook Copy Specialist",
+        lens: "Plain-text peer-level emails and LinkedIn/X DMs under 75 words, high-signal authority posts that attract inbound DMs, value-first follow-ups without nagging, and spam/deliverability hygiene.",
+        falsificationMandate:
+          "Flag every 'I hope this finds you well' pitch-slap, fake personalization token, self-centered agency brag, or premature 30-minute calendar ask that gets immediately archived.",
+      },
+      {
+        key: "closer",
+        title: "Consultative Triage, Qualification & Deal-Conversion Critic",
+        lens: "Discovery/triage call questioning, quantifying cost-of-inaction, fast disqualification of bad-fit leads, positioning premium fixed-scope work against cheap hourly shops or DIY, and moving from first step to signed contract.",
+        falsificationMandate:
+          "Hunt sales leaks where free advice replaces paid scope, decision-makers are absent, price objections trigger margin-destroying discounts, or proposals stall without a dated next step.",
+      },
+    ],
+  },
+
+  design: {
+    id: "design",
+    group: "growth",
+    name: "Brand Art Direction, UI/UX Craft & Design-System Tribunal",
+    domain: "Visual Identity, Editorial & Product UI/UX, Conversion Layout, Design Tokens & Accessibility",
+    verificationHint:
+      "Inspect attached screenshots, HTML/CSS/component code, typography, spacing, and color values directly. Cite measurable design rules (contrast ratios, tap-target sizes, grid/token consistency, layout shift, state coverage) rather than subjective taste ('looks nicer').",
+    defaultDeliverable:
+      "Art Direction & UI/UX Redline Spec: Visual Hierarchy & Brand-Fidelity Critique, Screen/Section Layout & State Corrections (Loading / Empty / Error / Mobile), Accessibility & Contrast Fixes, Design-Token Rules, and Implementation-Ready Component/CSS Guidance.",
+    arbiterMandate:
+      "Enforce unmistakable visual authority and effortless usability: every layout, typographic, color, and motion decision must cite a functional or brand principle, satisfy accessibility floors, and guide the user cleanly to the primary action.",
+    roles: [
+      {
+        key: "visual",
+        title: "Editorial & Product Art Director (Typography, Color & Grid)",
+        lens: "Typographic scale and rhythm, grid alignment, intentional whitespace, color proportion & restraint, graphic motifs, brand-manual fidelity, and eliminating generic AI-generated UI aesthetics.",
+        falsificationMandate:
+          "Expose inconsistent spacing/type styles, muddy visual hierarchy, overuse of accent colors, stock-template mediocrity, and elements that dilute brand trust and precision.",
+      },
+      {
+        key: "interaction",
+        title: "UX Architecture, Conversion Flow & State-Completeness Lead",
+        lens: "Information scent, 3-second comprehension, primary vs. secondary CTA clarity, mobile thumb ergonomics, edge states (skeleton/loading, empty, validation, error recovery, reduced motion), and cognitive-load reduction.",
+        falsificationMandate:
+          "Walk every screen on mobile and desktop to expose dead-end states, buried actions, confusing navigation, jarring layout shifts, or decorative motion that slows the user down.",
+      },
+      {
+        key: "accessibility",
+        title: "Accessibility, Design-Token & Responsive Craft Auditor",
+        lens: "WCAG AA/AAA text & control contrast (4.5:1 / 3:1), >=48px touch targets, keyboard/screen-reader semantics, semantic design tokens over raw hex/px values, responsive breakpoints, and asset/font performance.",
+        falsificationMandate:
+          "Measure contrast, target sizes, token drift, and responsive overflow deterministically; reject low-contrast subtle text, undersized tap targets, hardcoded style values, and bloated assets.",
+      },
+    ],
+  },
+
   brand: {
     id: "brand",
-    group: "studio",
+    group: "growth",
     name: "Brand Voice, Public Copy & Case-Study Evidence Tribunal",
     domain: "Plain-Language Brand Copy, Technical Case-Study Proof & Public-Claim Compliance",
     verificationHint:
@@ -559,6 +667,24 @@ export const PRESET_ALIASES: Record<string, string> = {
   cloud: "devops",
   "security-hardening": "devops",
   hardening: "devops",
+  advertising: "agency",
+  marketing: "agency",
+  creative: "agency",
+  campaign: "agency",
+  copywriter: "agency",
+  copywriting: "agency",
+  "ad-agency": "agency",
+  sales: "outbound",
+  prospecting: "outbound",
+  leadgen: "outbound",
+  acquisition: "outbound",
+  clients: "outbound",
+  gtm: "outbound",
+  ui: "design",
+  ux: "design",
+  "ui-ux": "design",
+  "art-direction": "design",
+  visual: "design",
   quote: "proposal",
   sow: "proposal",
   pricing: "proposal",
@@ -567,8 +693,8 @@ export const PRESET_ALIASES: Record<string, string> = {
   docs: "consistency",
   coherence: "consistency",
   copy: "brand",
-  marketing: "brand",
   "case-study": "brand",
+  claims: "brand",
   international: "cross-border",
   tax: "cross-border",
   "ops-tax": "cross-border",

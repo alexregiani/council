@@ -341,7 +341,11 @@ test("council help and --help exit 0 with readable guide of modes, presets, role
     assert.match(out.stdout, /MODES/);
     assert.match(out.stdout, /PRESETS & ASSIGNABLE ROLE KEYS/);
     assert.match(out.stdout, /Product & Engineering Delivery Panels:/);
-    assert.match(out.stdout, /Studio Deal, Operations & Brand Panels:/);
+    assert.match(out.stdout, /Growth, Advertising, Copywriting & Design Panels:/);
+    assert.match(out.stdout, /Studio Deal, Operations & Governance Panels:/);
+    assert.match(out.stdout, /agency\s+Full-Stack Advertising/);
+    assert.match(out.stdout, /outbound\s+B2B Client Acquisition/);
+    assert.match(out.stdout, /design\s+Brand Art Direction/);
     assert.match(out.stdout, /proposal\s+Fixed-Price Proposal/);
     assert.match(out.stdout, /rescue\s+Codebase Rescue/);
     assert.match(out.stdout, /consistency\s+Cross-Document Source-of-Truth/);
@@ -351,7 +355,7 @@ test("council help and --help exit 0 with readable guide of modes, presets, role
   }
 });
 
-test("all 14 built-in presets, delivery/studio role keys, friendly aliases, and unknown-preset guard work cleanly", () => {
+test("all 17 built-in presets, delivery/growth/studio role keys, friendly aliases, and unknown-preset guard work cleanly", () => {
   const expectedIds = [
     "lawyers",
     "accountants",
@@ -363,6 +367,9 @@ test("all 14 built-in presets, delivery/studio role keys, friendly aliases, and 
     "devops",
     "proposal",
     "consistency",
+    "agency",
+    "outbound",
+    "design",
     "brand",
     "cross-border",
     "self-improve",
@@ -389,6 +396,12 @@ test("all 14 built-in presets, delivery/studio role keys, friendly aliases, and 
   assert.equal(resolvePresetId("mvp"), "discovery");
   assert.equal(resolvePresetId("workflow"), "ai-workflow");
   assert.equal(resolvePresetId("hardening"), "devops");
+  assert.equal(resolvePresetId("marketing"), "agency");
+  assert.equal(resolvePresetId("advertising"), "agency");
+  assert.equal(resolvePresetId("copywriter"), "agency");
+  assert.equal(resolvePresetId("sales"), "outbound");
+  assert.equal(resolvePresetId("clients"), "outbound");
+  assert.equal(resolvePresetId("ui-ux"), "design");
   assert.equal(resolvePresetId("drift"), "consistency");
   assert.equal(resolvePresetId("case-study"), "brand");
   assert.equal(resolvePresetId("international"), "cross-border");
@@ -399,6 +412,14 @@ test("all 14 built-in presets, delivery/studio role keys, friendly aliases, and 
     { id: "claude", name: "Claude", instance: "claude", model: "claude", options: {} },
     { id: "gemini", name: "Gemini", instance: "antigravity", model: "gemini", options: {} },
   ];
+
+  const agencyRoles = resolveRoles(seats, {
+    preset: "marketing",
+    assignments: { gpt: "hunter", claude: "copywriter", gemini: "artdirector" },
+  })!;
+  assert.equal(agencyRoles.gpt.key, "hunter");
+  assert.equal(agencyRoles.claude.key, "copywriter");
+  assert.equal(agencyRoles.gemini.key, "artdirector");
 
   const dealRoles = resolveRoles(seats, {
     preset: "sow",

@@ -18,7 +18,7 @@ If the user invoked `$council` / `/council` without explicitly specifying mode, 
 1. **Mode:**
    - `(Recommended) Adversarial Tribunal` — Orthogonal specialists cross-examine each other on a Shared Blackboard + decoupled Arbiter synthesizes one deliverable + Human Escalation Cards
    - `Classic Council` — 3 independent full answers, bias-corrected peer scoring, confrontation, best answer wins
-2. **Specialist Panel / Preset** *(put the best-matching preset first with `(Recommended)` based on the user's task/files, and offer the most relevant options from the 14 built-in presets below)*:
+2. **Specialist Panel / Preset** *(put the best-matching preset first with `(Recommended)` based on the user's task/files, and offer the most relevant options from the 17 built-in presets below)*:
    - **Core Domain Panels:**
      - `Lawyers (contracts & redlines)` — `--preset lawyers` (`liability`, `commercial`, `litigator`)
      - `Accountants (GAAP/IFRS & forensic audit)` — `--preset accountants` (`forensic`, `gaap`, `cfo`)
@@ -29,10 +29,14 @@ If the user invoked `$council` / `/council` without explicitly specifying mode, 
      - `Rescue (stalled/vibe-coded app triage, secrets & rescue-vs-rewrite)` — `--preset rescue` (`exposure`, `triage`, `product`)
      - `AI Workflow (AGENTS.md/CLAUDE.md, CI ratchets & MCP guardrails)` — `--preset ai-workflow` (`context`, `gates`, `guardrails`)
      - `DevOps & Hardening (CI/CD, cloud migration, MVSP & backup restores)` — `--preset devops` (`infra`, `hardening`, `sre`)
-   - **Studio Deal, Operations & Brand Panels:**
+   - **Growth, Advertising, Copywriting & Design Panels:**
+     - `Ad & Growth Agency (client hunter + direct-response copywriter + art director)` — `--preset agency` (`hunter`, `copywriter`, `artdirector`)
+     - `Client Outbound & Sales (prospecting triggers, cold DMs/emails & triage close)` — `--preset outbound` (`prospecting`, `outreach`, `closer`)
+     - `Design & UI/UX (editorial/product art direction, UX states, tokens & accessibility)` — `--preset design` (`visual`, `interaction`, `accessibility`)
+     - `Brand & Case-Study Proof (plain voice, metric provenance & forbidden claims)` — `--preset brand` (`voice`, `evidence`, `claims`)
+   - **Studio Deal, Operations & Governance Panels:**
      - `Proposal & SOW Gate (fixed-price margin floors, refund cash gap & scope)` — `--preset proposal` (`margin`, `scope`, `promises`)
      - `Cross-Doc Consistency (multi-file numbers, hold flags & promise drift)` — `--preset consistency` (`numbers`, `policy`, `buyer`)
-     - `Brand & Case Study (plain voice, metric provenance & forbidden claims)` — `--preset brand` (`voice`, `evidence`, `claims`)
      - `Cross-Border Ops (multi-country tax, contractor IP, GDPR & Tech E&O)` — `--preset cross-border` (`tax`, `workforce`, `coverage`)
    - **Meta & Custom Panels:**
      - `Self-Improve (audit & upgrade Council itself)` — runs `council self-improve` (`research`, `systems`, `antibloat`)
@@ -79,7 +83,7 @@ What they told you that matters: the situation, the limits, what they have tried
 
 Optional sections in `case.md` (or pass as CLI flags):
 - `## Mode`: `council` or `tribunal`
-- `## Preset`: `lawyers`, `accountants`, `implementation`, `strategy`, `discovery`, `rescue`, `ai-workflow`, `devops`, `proposal`, `consistency`, `brand`, `cross-border`, `self-improve`, or `custom`
+- `## Preset`: `lawyers`, `accountants`, `implementation`, `strategy`, `discovery`, `rescue`, `ai-workflow`, `devops`, `agency`, `outbound`, `design`, `brand`, `proposal`, `consistency`, `cross-border`, `self-improve`, or `custom`
 - `## Perspective`: e.g., `Representing the SaaS supplier`
 - `## Roles`: custom orthogonal seats (`- Role Title: Analytical lens | Falsification mandate`)
 
@@ -104,7 +108,7 @@ node bin/council.ts start <short-name> --mode tribunal --preset lawyers --failov
 
 Useful flags:
 - `--mode tribunal` — Use 5-phase Adversarial Blackboard + Proof-Over-Plurality Arbiter + Post-Synthesis Verification (`5-verify`).
-- `--preset <id>` — Assign orthogonal specialist lenses (`lawyers`, `accountants`, `implementation`, `strategy`, `discovery`, `rescue`, `ai-workflow`, `devops`, `proposal`, `consistency`, `brand`, `cross-border`, `self-improve`, `custom`; run `node bin/council.ts presets` or `help` to inspect role keys).
+- `--preset <id>` — Assign orthogonal specialist lenses (`lawyers`, `accountants`, `implementation`, `strategy`, `discovery`, `rescue`, `ai-workflow`, `devops`, `agency`, `outbound`, `design`, `brand`, `proposal`, `consistency`, `cross-border`, `self-improve`, `custom`; run `node bin/council.ts presets` or `help` to inspect role keys).
 - `--assign <seatId>=<roleKey>` — Explicitly assign which AI plays which specialist role (e.g. `--assign gpt=forensic --assign claude=gaap --assign gemini=cfo`), or `--pin-roles` to pin preset roles in `seats.json` order.
 - `--arbiter <seatId>` — Choose which AI acts as the Decoupled Arbiter (e.g. `--arbiter claude`).
 - `--shard` — Run a Sharded Swarm Pre-Scan (`0-shard-*`) across semantic sections/sheets/files in ephemeral worker threads before Phase 1 on large dossiers.
