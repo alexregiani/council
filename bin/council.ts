@@ -13,13 +13,15 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { exportVerifiedArtifacts } from "../lib/artifacts.ts";
+import { aggregateWorkspaceStats, type BenchmarkMethod, runBenchmarkSuite } from "../lib/benchmark.ts";
 import { deliver, failed } from "../lib/briefs.ts";
 import { hold } from "../lib/council.ts";
 import { buildDossier, readCase } from "../lib/intake.ts";
 import { parseAssignments, parseRoleSpec, PRESETS, type PresetGroup, resolvePresetId, resolveRoles } from "../lib/presets.ts";
 import { blackboardText, page, text, tribunalPage, tribunalText } from "../lib/report.ts";
-import { createCliTools, loadOrCreateState, validateRoster, writeAtomic } from "../lib/runner.ts";
+import { cleanupIsolatedStage, createCliTools, loadOrCreateState, prepareIsolatedStage, validateRoster, writeAtomic } from "../lib/runner.ts";
 import { checkT3 } from "../lib/t3.ts";
+import { compileRunTelemetry, exportRunTelemetryFiles } from "../lib/telemetry.ts";
 import { holdTribunal } from "../lib/tribunal.ts";
 import type { Mode, Run, Seat } from "../lib/types.ts";
 
@@ -72,6 +74,9 @@ MODES
 COMMANDS
   council start <case> [options]        Build locked dossier (.docx/.xlsx/.pdf/code/images) & run all rounds
   council resume <case>                 Continue an interrupted run without repeating completed steps
+  council benchmark <case> [options]    Run Solo AIs vs. Classic Council vs. Tribunal + blind cross-family judges
+                                        -> exports graph-ready CSVs, benchmark.xlsx, and SVG chart benchmark.html
+  council stats                         Aggregate all historical runs & benchmarks into cases/_metrics/ (.csv + .xlsx)
   council self-improve [options]        Audit & evolve Council itself (snapshots code, excludes private cases, web on)
   council presets                       Print built-in presets and assignable role keys as JSON
   council install-global                Install $council / /council globally + ~/.local/bin/council CLI
@@ -94,15 +99,20 @@ KEY OPTIONS
   --web / --no-web                      Enable web search (off by default on start; on by default on self-improve)
   --quick                               (Classic) Exit after Round 2 only when all 6 strict consensus floors pass
   --no-rubric / --no-verify             (Tribunal) Omit 4-axis rubric or skip Phase 5 post-synthesis verification
+  --methods solo,council,tribunal       (Benchmark) Contenders to compare head-to-head (default: all three)
+  --solo <seatId[,seatId]>              (Benchmark) Limit Solo baselines to specific seat IDs (default: all primary seats)
 
-EXPORTED OUTPUTS (in cases/<name>/runs/<timestamp>/)
-  result.html                           Interactive T3 Code inline report (Human Escalation Cards, Rubric, Ledger)
+EXPORTED OUTPUTS & HARD GRAPH TELEMETRY
+  result.html / benchmark.html          Interactive T3 Code inline report + pure-SVG Pareto, Gantt & Win-Matrix charts
   answer.md / result.md / blackboard.md Final deliverable, executive summary, and full claim audit trail
-  deliverables/                         Auto-exported Word (.docx), Excel (.xlsx), CSVs, unified .patch +
-                                        deterministic Debit=Credit journal balance and code syntax checks
+  telemetry.json / deliverables/        Auto-exported Word (.docx), Excel (.xlsx), CSVs, unified .patch, PLUS
+                                        telemetry.xlsx & telemetry-{steps,phases,seats}.csv on EVERY run
+  cases/_metrics/all-metrics.xlsx       Master cross-case longitudinal workbook & CSVs built by "council stats"
 
 EXAMPLES
   # In T3 Code: type "$council" + Enter for clickable choice cards, or "$council help" for this guide
+  council benchmark msa --preset lawyers --perspective "Supplier" --failover
+  council stats
   council start launch-campaign --mode tribunal --preset agency --assign gpt=hunter --assign claude=copywriter --assign gemini=artdirector --failover
   council start get-clients --mode tribunal --preset outbound --web --failover
   council start landing-redesign --mode tribunal --preset design --failover
@@ -301,13 +311,21 @@ const carryOut = async (run: Run): Promise<void> => {
   const { dir, title } = run;
   const mode: Mode = run.mode ?? "council";
   const note = (line: string) => appendFileSync(join(dir, "log.txt"), `${new Date().toTimeString().slice(0, 8)} ${line}\n`);
-  const state = loadOrCreateState(dir, run.seats);
-  const tools = createCliTools({ root, run, state, note });
+  const stageDir = prepareIsolatedStage(dir);
+  const isolatedRun: Run = { ...run, stageDir };
+  const state = loadOrCreateState(dir, isolatedRun.seats);
+  const tools = createCliTools({ root, run: isolatedRun, state, note });
 
   try {
     if (mode === "tribunal") {
-      const result = await holdTribunal(run, tools);
-      result.artifacts = exportVerifiedArtifacts(dir, title, result.answer);
+      const result = await holdTribunal(isolatedRun, tools);
+      const telemetry = compileRunTelemetry(isolatedRun, tools.telemetry!.snapshot(), result, "tribunal");
+      result.telemetry = telemetry;
+      result.artifacts = exportRunTelemetryFiles(
+        dir,
+        telemetry,
+        exportVerifiedArtifacts(dir, title, result.answer),
+      );
       writeAtomic(join(dir, "result.json"), JSON.stringify(result, null, 2));
       writeAtomic(join(dir, "blackboard.md"), blackboardText(result));
       writeAtomic(join(dir, "result.md"), tribunalText(result));
@@ -322,8 +340,14 @@ const carryOut = async (run: Run): Promise<void> => {
         )}`,
       );
     } else {
-      const result = await hold(run, tools);
-      result.artifacts = exportVerifiedArtifacts(dir, title, result.answer);
+      const result = await hold(isolatedRun, tools);
+      const telemetry = compileRunTelemetry(isolatedRun, tools.telemetry!.snapshot(), result, "council");
+      result.telemetry = telemetry;
+      result.artifacts = exportRunTelemetryFiles(
+        dir,
+        telemetry,
+        exportVerifiedArtifacts(dir, title, result.answer),
+      );
       writeAtomic(join(dir, "result.json"), JSON.stringify(result, null, 2));
       writeAtomic(join(dir, "result.md"), text(result));
       writeAtomic(join(dir, "answer.md"), `${result.answer.trim()}\n`);
@@ -339,6 +363,8 @@ const carryOut = async (run: Run): Promise<void> => {
     }
   } catch (error) {
     throw new Error(`\n${failed(title, (error as Error).message, `node bin/council.ts resume ${run.id.split("/")[0]}`)}`);
+  } finally {
+    cleanupIsolatedStage(stageDir);
   }
 };
 
@@ -480,6 +506,8 @@ const main = async (): Promise<void> => {
       arbiter: { type: "string" },
       focus: { type: "string" },
       "seats-file": { type: "string" },
+      methods: { type: "string" },
+      solo: { type: "string" },
       role: { type: "string", multiple: true, default: [] },
       assign: { type: "string", multiple: true, default: [] },
     },
@@ -488,6 +516,63 @@ const main = async (): Promise<void> => {
   if (values.help || command === "help" || command === undefined) return showHelp();
   if (command === "presets") return showPresets();
   if (command === "install-global") return installGlobal();
+  if (command === "stats" || command === "metrics") {
+    const summary = aggregateWorkspaceStats(root);
+    console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
+  if (name !== undefined && command === "benchmark") {
+    const seatsPath = values["seats-file"] ? resolve(values["seats-file"]) : join(root, "seats.json");
+    if (!existsSync(seatsPath)) throw new Error(`Seats config not found: ${seatsPath}`);
+    const rawConfig = JSON.parse(readFileSync(seatsPath, "utf8")) as SeatsConfig;
+    const arbiter = resolveArbiterOverride(values.arbiter, rawConfig);
+    const seatsConfig: SeatsConfig = { ...rawConfig, arbiter };
+    await checkT3(root);
+
+    const parsedMethods = (values.methods ?? "solo,council,tribunal")
+      .split(",")
+      .map((m) => m.trim().toLowerCase())
+      .filter(Boolean);
+    for (const m of parsedMethods) {
+      if (m !== "solo" && m !== "council" && m !== "tribunal") {
+        throw new Error(`Unknown benchmark method "${m}". Use comma-separated values from: solo,council,tribunal.`);
+      }
+    }
+    const soloFilter = values.solo
+      ? values.solo
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
+    const { benchDir, result } = await runBenchmarkSuite({
+      root,
+      caseName: name,
+      seatsConfig,
+      methods: parsedMethods as BenchmarkMethod[],
+      soloFilter,
+      preset: values.preset,
+      perspective: values.perspective,
+      roles: values.role,
+      assigns: values.assign,
+      pinRoles: values["pin-roles"],
+      shard: values.shard,
+      web: values.web,
+      failover: values.failover,
+      quick: values.quick,
+      noRubric: values["no-rubric"],
+      noVerify: values["no-verify"],
+      note: (line) => console.log(`[bench] ${line}`),
+    });
+    console.log(
+      `\nBenchmark "${result.title}" complete -> ${benchDir}\n` +
+        `- Visual SVG Charts (publish with html_preview -> html_render): ${join(benchDir, "benchmark.html")}\n` +
+        `- Excel Workbook (5 sheets): ${join(benchDir, "benchmark.xlsx")}\n` +
+        `- Graph CSVs: ${join(benchDir, "csv", "contenders.csv")}, ${join(benchDir, "csv", "judgments.csv")}, ${join(benchDir, "csv", "pairwise.csv")}, ${join(benchDir, "csv", "steps.csv")}\n` +
+        `- Top Contender: ${result.contenders[0]?.label} (Fair ${result.contenders[0]?.biasCorrectedScore.toFixed(1)}, Cross-Family ${result.contenders[0]?.crossFamilyScore.toFixed(1)}, Lift vs Best Solo ${result.contenders[0]?.liftOverBestSolo.toFixed(1)} pts)`,
+    );
+    return;
+  }
   if (command === "self-improve") {
     return selfImprove({
       focus: values.focus ?? "",
@@ -518,7 +603,7 @@ const main = async (): Promise<void> => {
   }
   if (name !== undefined && command === "resume") return resume(name);
   throw new Error(
-    `Usage: node bin/council.ts start <case> [--mode council|tribunal] [--preset <${Object.keys(PRESETS).join("|")}>] [--perspective "..."] [--role "Title::Lens::Mandate"] [--assign <seat>=<role>] [--pin-roles] [--arbiter <seatId>] [--seats-file <path>] [--shard] [--no-verify] [--web] [--failover] [--quick] [--no-rubric], or: self-improve [--focus "..."] [--no-web] [--failover] [--shard], resume <case>, presets, install-global, help`,
+    `Usage: node bin/council.ts start <case> [--mode council|tribunal] [--preset <${Object.keys(PRESETS).join("|")}>] [--perspective "..."] [--role "Title::Lens::Mandate"] [--assign <seat>=<role>] [--pin-roles] [--arbiter <seatId>] [--seats-file <path>] [--shard] [--no-verify] [--web] [--failover] [--quick] [--no-rubric], or: benchmark <case> [--methods solo,council,tribunal] [--solo <seatIds>], stats, self-improve [--focus "..."] [--no-web] [--failover] [--shard], resume <case>, presets, install-global, help`,
   );
 };
 

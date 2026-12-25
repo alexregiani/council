@@ -18,6 +18,7 @@ If the user invoked `$council` / `/council` without explicitly specifying mode, 
 1. **Mode:**
    - `(Recommended) Adversarial Tribunal` — Orthogonal specialists cross-examine each other on a Shared Blackboard + decoupled Arbiter synthesizes one deliverable + Human Escalation Cards
    - `Classic Council` — 3 independent full answers, bias-corrected peer scoring, confrontation, best answer wins
+   - `Head-to-Head Benchmark (Solo vs. Council vs. Tribunal)` — Runs single AIs alone vs. Council/Tribunal on the same locked dossier + blind cross-family judges -> exports CSVs, `.xlsx`, and SVG Pareto/Win-Matrix charts (`council benchmark`)
 2. **Specialist Panel / Preset** *(put the best-matching preset first with `(Recommended)` based on the user's task/files, and offer the most relevant options from the 17 built-in presets below)*:
    - **Core Domain Panels:**
      - `Lawyers (contracts & redlines)` — `--preset lawyers` (`liability`, `commercial`, `litigator`)
@@ -102,8 +103,11 @@ It takes 10 to 30 minutes, so run it in the background as a standalone command:
 # Classic peer-rated Council
 node bin/council.ts start <short-name>
 
-# Adversarial Tribunal (e.g., 3 lawyers, 3 accountants, 3 engineers, or custom)
-node bin/council.ts start <short-name> --mode tribunal --preset lawyers --failover
+# Head-to-Head Blind Benchmark (Solo AIs vs. Classic Council vs. Adversarial Tribunal -> CSVs + .xlsx + SVG charts)
+node bin/council.ts benchmark <short-name> --preset lawyers --failover
+
+# Longitudinal Cross-Case Hard Telemetry Aggregator (-> cases/_metrics/all-metrics.xlsx & CSVs)
+node bin/council.ts stats
 ```
 
 Useful flags:

@@ -6,11 +6,13 @@
 //  - `scheduledSeats` vs `activeSeats` separation for selective rounds
 //  - Isolated Phase 4 Arbiter execution with validation retry and failover
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as briefs from "./briefs.ts";
 import { fingerprint } from "./intake.ts";
 import { ask as askT3, type Schema, type Submission } from "./t3.ts";
+import { TelemetryRecorder } from "./telemetry.ts";
 import type { RoleSpec, Run, RunnerState, Seat, SeatReplacement } from "./types.ts";
 
 export type Tools = {
@@ -32,6 +34,8 @@ export type Tools = {
   /** Optional persisted controller state (from `steps/state.json`). */
   state?: RunnerState;
   saveState?: (state: RunnerState) => void;
+  /** Optional crash-safe hard telemetry recorder (`steps/telemetry-raw.json`). */
+  telemetry?: TelemetryRecorder;
 };
 
 let tmpSeq = 0;
@@ -110,8 +114,41 @@ export const saveStateAtomic = (dir: string, state: RunnerState): void => {
 };
 
 /**
+ * Stage a clean isolated temp directory containing ONLY the locked `dossier/` and `papers/`,
+ * preventing any seat from stumbling across `steps/*.json` or earlier benchmark runs in `cases/<case>/runs/`.
+ */
+export const prepareIsolatedStage = (runDir: string): string => {
+  const stageDir = mkdtempSync(join(tmpdir(), "council-stage-"));
+  mkdirSync(join(stageDir, "papers"), { recursive: true });
+  cpSync(join(runDir, "dossier"), join(stageDir, "dossier"), { recursive: true });
+  return stageDir;
+};
+
+export const cleanupIsolatedStage = (stageDir?: string): void => {
+  if (!stageDir || !existsSync(stageDir)) return;
+  const makeWritable = (p: string) => {
+    try {
+      chmodSync(p, 0o700);
+      for (const e of readdirSync(p, { withFileTypes: true })) {
+        const child = join(p, e.name);
+        if (e.isDirectory()) makeWritable(child);
+        else chmodSync(child, 0o600);
+      }
+    } catch {
+      // best effort
+    }
+  };
+  makeWritable(stageDir);
+  try {
+    rmSync(stageDir, { recursive: true, force: true });
+  } catch {
+    // best effort
+  }
+};
+
+/**
  * Create CLI-grade Tools backed by `steps/<step>.json` with validate-before-save,
- * atomic writes, opaque paper filenames, and SHA-256 dossier tamper verification.
+ * atomic writes, opaque paper filenames, isolated staging, hard telemetry, and SHA-256 dossier tamper verification.
  */
 export const createCliTools = ({
   root,
@@ -126,7 +163,9 @@ export const createCliTools = ({
 }): Tools => {
   const { dir, title } = run;
   for (const folder of ["steps", "papers"]) mkdirSync(join(dir, folder), { recursive: true });
+  if (run.stageDir) mkdirSync(join(run.stageDir, "papers"), { recursive: true });
   const kept = (step: string) => join(dir, "steps", `${step}.json`);
+  const telemetry = new TelemetryRecorder(dir, join(dir, "dossier"), writeAtomic);
 
   const askDirect = async <A>(
     step: string,
@@ -144,10 +183,41 @@ export const createCliTools = ({
     const began = Date.now();
     try {
       const submission = await askT3<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread);
+      const ended = Date.now();
+      const serialized = JSON.stringify(submission.value ?? "");
+      telemetry.record({
+        step,
+        seat,
+        isNewThread: thread === undefined,
+        startedAtMs: began,
+        endedAtMs: ended,
+        attempts: 1,
+        validationRetries: 0,
+        status: "ok",
+        brief,
+        outputChars: serialized.length,
+        threadId: submission.thread,
+        threadMeta: submission.threadMeta,
+      });
       writeAtomic(kept(step), JSON.stringify(submission, null, 2));
-      note(`${step} done after ${Math.round((Date.now() - began) / 1000)} s`);
+      note(`${step} done after ${Math.round((ended - began) / 1000)} s`);
       return submission;
     } catch (error) {
+      const ended = Date.now();
+      telemetry.record({
+        step,
+        seat,
+        isNewThread: thread === undefined,
+        startedAtMs: began,
+        endedAtMs: ended,
+        attempts: 1,
+        validationRetries: 0,
+        status: "failed",
+        error: (error as Error).message,
+        brief,
+        outputChars: 0,
+        threadId: thread,
+      });
       note(`${step} failed: ${(error as Error).message}`);
       throw error;
     }
@@ -169,32 +239,85 @@ export const createCliTools = ({
     }
     note(`${step} starts`);
     const began = Date.now();
+    let attempts = 1;
+    let lastThreadId = thread;
     try {
       const first = await askT3<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread);
+      lastThreadId = first.thread;
       const problem = flaw(first.value);
       if (problem === null) {
+        const ended = Date.now();
+        const serialized = JSON.stringify(first.value ?? "");
+        telemetry.record({
+          step,
+          seat,
+          isNewThread: thread === undefined,
+          startedAtMs: began,
+          endedAtMs: ended,
+          attempts: 1,
+          validationRetries: 0,
+          status: "ok",
+          brief,
+          outputChars: serialized.length,
+          threadId: first.thread,
+          threadMeta: first.threadMeta,
+        });
         writeAtomic(kept(step), JSON.stringify(first, null, 2));
-        note(`${step} done after ${Math.round((Date.now() - began) / 1000)} s`);
+        note(`${step} done after ${Math.round((ended - began) / 1000)} s`);
         return first;
       }
       note(`${step} rejected (${problem}); retrying once`);
+      attempts = 2;
+      const retryBrief = briefs.again(problem);
       const second = await askT3<A>(
         root,
         `${seat.name} · ${title}`,
         seat,
-        briefs.again(problem),
+        retryBrief,
         schema,
         first.thread,
       );
+      lastThreadId = second.thread;
       const still = flaw(second.value);
       if (still !== null) {
         note(`${step} rejected twice (${still})`);
         throw new Error(still);
       }
+      const ended = Date.now();
+      const serialized = JSON.stringify(second.value ?? "");
+      telemetry.record({
+        step,
+        seat,
+        isNewThread: thread === undefined,
+        startedAtMs: began,
+        endedAtMs: ended,
+        attempts: 2,
+        validationRetries: 1,
+        status: "retried_ok",
+        brief: `${brief}\n${retryBrief}`,
+        outputChars: serialized.length,
+        threadId: second.thread,
+        threadMeta: second.threadMeta,
+      });
       writeAtomic(kept(step), JSON.stringify(second, null, 2));
-      note(`${step} done on retry after ${Math.round((Date.now() - began) / 1000)} s`);
+      note(`${step} done on retry after ${Math.round((ended - began) / 1000)} s`);
       return second;
     } catch (error) {
+      const ended = Date.now();
+      telemetry.record({
+        step,
+        seat,
+        isNewThread: thread === undefined,
+        startedAtMs: began,
+        endedAtMs: ended,
+        attempts,
+        validationRetries: attempts > 1 ? 1 : 0,
+        status: "failed",
+        error: (error as Error).message,
+        brief,
+        outputChars: 0,
+        threadId: lastThreadId,
+      });
       note(`${step} failed: ${(error as Error).message}`);
       throw error;
     }
@@ -212,12 +335,21 @@ export const createCliTools = ({
   };
 
   const paper = (name: string, words: string): string => {
-    if (fingerprint(join(dir, "dossier")) !== run.contextId) {
+    const tamperFailed =
+      fingerprint(join(dir, "dossier")) !== run.contextId ||
+      (run.stageDir !== undefined && fingerprint(join(run.stageDir, "dossier")) !== run.contextId);
+    if (tamperFailed) {
       throw new Error("The shared files changed while the council was working, so the AIs no longer had the same ones.");
     }
-    const file = join(dir, "papers", `${opaqueFileName(name)}.md`);
-    writeAtomic(file, words);
-    return file;
+    const baseName = `${opaqueFileName(name)}.md`;
+    const archivedFile = join(dir, "papers", baseName);
+    writeAtomic(archivedFile, words);
+    if (run.stageDir) {
+      const stagedFile = join(run.stageDir, "papers", baseName);
+      writeAtomic(stagedFile, words);
+      return stagedFile;
+    }
+    return archivedFile;
   };
 
   return {
@@ -227,6 +359,7 @@ export const createCliTools = ({
     paper,
     state,
     saveState: (next) => saveStateAtomic(dir, next),
+    telemetry,
   };
 };
 

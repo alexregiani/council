@@ -78,7 +78,7 @@ export type SeatRigorTelemetry = {
 
 /** Deterministic check performed on exported deliverable artifacts (e.g., Dr=Cr journal balance, syntax, diff headers). */
 export type ArtifactCheck = {
-  kind: "journal_balance" | "code_syntax" | "patch_format" | "table_export" | "docx_export";
+  kind: "journal_balance" | "code_syntax" | "patch_format" | "table_export" | "docx_export" | "telemetry_export";
   target: string;
   passed: boolean;
   detail: string;
@@ -87,6 +87,149 @@ export type ArtifactCheck = {
 export type ExportedArtifacts = {
   files: { path: string; kind: "docx" | "xlsx" | "csv" | "patch" | "code" }[];
   checks: ArtifactCheck[];
+};
+
+export type ModelFamily = "openai" | "anthropic" | "google" | "other";
+
+/** Micro-level hard telemetry for a single LLM turn (Gantt, latency, retry, char/token, and tool-item ready). */
+export type StepTelemetry = {
+  runId: string;
+  caseName: string;
+  mode: "council" | "tribunal" | "solo";
+  preset: string;
+  stepOrder: number;
+  phaseIndex: number;
+  phaseName: string;
+  step: string;
+  seatId: string;
+  seatName: string;
+  providerInstance: string;
+  model: string;
+  modelFamily: ModelFamily;
+  startedAtIso: string;
+  endedAtIso: string;
+  startOffsetMs: number;
+  endOffsetMs: number;
+  durationMs: number;
+  attempts: number;
+  validationRetries: number;
+  status: "ok" | "retried_ok" | "failed";
+  error?: string;
+  promptChars: number;
+  referencedFilesChars: number;
+  outputChars: number;
+  estInputTokens: number;
+  estOutputTokens: number;
+  estTotalTokens: number;
+  outputCharsPerSec: number;
+  threadId?: string;
+  threadLink?: string;
+  threadItemsDelta?: number;
+};
+
+/** Phase/round aggregate telemetry (wall-clock vs. cumulative compute & parallelism speedup). */
+export type PhaseTelemetry = {
+  phaseIndex: number;
+  phaseName: string;
+  callsCount: number;
+  succeededCount: number;
+  failedCount: number;
+  validationRetries: number;
+  wallClockMs: number;
+  cumulativeComputeMs: number;
+  parallelismFactor: number;
+  meanStepMs: number;
+  minStepMs: number;
+  maxStepMs: number;
+  stragglerSeat: string;
+  estInputTokens: number;
+  estOutputTokens: number;
+  estTotalTokens: number;
+};
+
+/** Per-seat quantitative rollup combining compute/tokens, reliability, anti-sycophancy rigor, and outcome quality. */
+export type SeatTelemetrySummary = {
+  seatId: string;
+  seatName: string;
+  providerInstance: string;
+  model: string;
+  modelFamily: ModelFamily;
+  roleKey: string;
+  turnsRun: number;
+  turnsSucceeded: number;
+  turnsFailed: number;
+  validationRetries: number;
+  wasReplaced: boolean;
+  totalComputeMs: number;
+  meanTurnMs: number;
+  maxTurnMs: number;
+  promptChars: number;
+  referencedFilesChars: number;
+  outputChars: number;
+  estInputTokens: number;
+  estOutputTokens: number;
+  estTotalTokens: number;
+  threadItemsTotal: number;
+  challengesIssued: number;
+  strengthensIssued: number;
+  verificationsIssued: number;
+  criticismsAccepted: number;
+  criticismsRejected: number;
+  rigorAlerts: number;
+  // Classic Council quality columns (null in Tribunal)
+  round2Score: number | null;
+  round4Score: number | null;
+  scoreDelta: number | null;
+  pickedByCount: number | null;
+  isWinner: boolean | null;
+  // Tribunal quality columns (null in Classic)
+  issuesRaised: number | null;
+  issuesAdopted: number | null;
+  adoptionPrecisionPct: number | null;
+  quotesVerified: number | null;
+  quoteVerifiedPct: number | null;
+  rubricIndependence: number | null;
+  rubricFalsification: number | null;
+  rubricGrounding: number | null;
+  rubricCoherence: number | null;
+  rubricAvg: number | null;
+};
+
+/** Complete hard quantitative telemetry attached to every finished run (`result.telemetry` + `telemetry.json`). */
+export type RunTelemetry = {
+  runId: string;
+  caseName: string;
+  mode: "council" | "tribunal" | "solo";
+  preset: string;
+  startedAtIso: string;
+  endedAtIso: string;
+  summary: {
+    wallClockMs: number;
+    wallClockSec: number;
+    cumulativeComputeMs: number;
+    cumulativeComputeSec: number;
+    parallelismSpeedup: number;
+    totalCalls: number;
+    succeededCalls: number;
+    failedCalls: number;
+    totalValidationRetries: number;
+    failoverCount: number;
+    dossierFiles: number;
+    dossierChars: number;
+    estDossierTokens: number;
+    totalPromptChars: number;
+    totalReferencedFilesChars: number;
+    totalOutputChars: number;
+    estInputTokens: number;
+    estOutputTokens: number;
+    estTotalTokens: number;
+    totalThreadItems: number;
+    finalDeliverableChars: number;
+    finalDeliverableWords: number;
+  };
+  steps: StepTelemetry[];
+  phases: PhaseTelemetry[];
+  seats: SeatTelemetrySummary[];
 };
 
 /** Everything a council or tribunal needs, fixed when it starts and kept as run.json. */
@@ -124,6 +267,8 @@ export type Run = {
   shard?: boolean;
   /** Skip Phase 5 post-synthesis verification (`5-verify`) in Tribunal mode. */
   noVerify?: boolean;
+  /** Optional isolated read-only staging directory holding only `dossier/` and `papers/` during live execution. */
+  stageDir?: string;
   /** Private seeds (loaded from steps/state.json when running via CLI). */
   aliasSeed?: string;
   roleSeed?: string;
@@ -191,6 +336,7 @@ export type Result = {
   roles?: Record<string, RoleSpec>;
   rigor?: { alerts: RigorAlert[]; perSeat: Record<string, SeatRigorTelemetry> };
   artifacts?: ExportedArtifacts;
+  telemetry?: RunTelemetry;
 };
 
 // --- Tribunal (Adversarial Blackboard + Decoupled Arbiter + Post-Synthesis Verification) Mode Types ---
@@ -408,6 +554,7 @@ export type TribunalResult = {
   swarm?: SwarmPreScanSummary;
   verification?: SynthesisVerification;
   artifacts?: ExportedArtifacts;
+  telemetry?: RunTelemetry;
   metrics: {
     totalIssues: number;
     adoptedIssues: number;

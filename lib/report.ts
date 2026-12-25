@@ -1,6 +1,6 @@
 // The result as a page to look at and as text for an agent to read. Only here do the names come back.
 import { Marked } from "marked";
-import type { QuoteMatch, Result, Round, TribunalIssue, TribunalResult } from "./types.ts";
+import type { QuoteMatch, Result, Round, RunTelemetry, TribunalIssue, TribunalResult } from "./types.ts";
 
 const points = (score: number): number => Math.round(Math.max(0, Math.min(100, score)));
 const short = (name: string): string => name.split(" ")[0];
@@ -409,6 +409,56 @@ footer p + p { margin-top: 6px; }
 }
 `;
 
+const renderTelemetryHtml = (telemetry?: RunTelemetry): string => {
+  if (!telemetry || telemetry.steps.length === 0) return "";
+  const s = telemetry.summary;
+  const totalSpanMs = Math.max(1, s.wallClockMs);
+  const rowH = 26;
+  const svgH = Math.max(80, telemetry.steps.length * rowH + 28);
+  const ganttRows = telemetry.steps
+    .map((st, i) => {
+      const y = 18 + i * rowH;
+      const x = 190 + (st.startOffsetMs / totalSpanMs) * 430;
+      const w = Math.max(4, (st.durationMs / totalSpanMs) * 430);
+      const fill = st.status === "failed" ? "#dc2626" : st.status === "retried_ok" ? "#d97706" : "#2563eb";
+      return `<g>
+        <text x="182" y="${y + 13}" text-anchor="end" font-size="11" fill="currentColor">${escape(st.step)}</text>
+        <rect x="${x.toFixed(1)}" y="${y + 2}" width="${w.toFixed(1)}" height="14" rx="3" fill="${fill}" opacity="0.85" />
+        <text x="${(x + w + 6).toFixed(1)}" y="${y + 13}" font-size="10.5" fill="currentColor">${(st.durationMs / 1000).toFixed(1)}s · ~${st.estTotalTokens.toLocaleString()} tok</text>
+      </g>`;
+    })
+    .join("");
+
+  const phaseRows = telemetry.phases
+    .map(
+      (ph) =>
+        `<tr><td><code>${escape(ph.phaseName)}</code></td><td>${ph.callsCount}</td><td>${(ph.wallClockMs / 1000).toFixed(1)}s</td><td>${(ph.cumulativeComputeMs / 1000).toFixed(1)}s</td><td><b>${ph.parallelismFactor.toFixed(2)}x</b></td><td>${escape(ph.stragglerSeat)}</td><td>${ph.estTotalTokens.toLocaleString()}</td></tr>`,
+    )
+    .join("");
+
+  const seatRows = telemetry.seats
+    .map(
+      (se) =>
+        `<tr><td><b>${escape(se.seatName)}</b> <small>${escape(se.model)} (${escape(se.modelFamily)}) · ${escape(se.roleKey)}</small></td><td>${se.turnsSucceeded}/${se.turnsRun}</td><td>${se.validationRetries}</td><td>${(se.totalComputeMs / 1000).toFixed(1)}s</td><td>${se.estTotalTokens.toLocaleString()}</td><td>${se.challengesIssued}C/${se.strengthensIssued}S/${se.verificationsIssued}V</td></tr>`,
+    )
+    .join("");
+
+  return `<details><summary><span>Hard Telemetry &amp; Execution Gantt<small>${s.wallClockSec}s wall-clock · ${s.parallelismSpeedup}x parallel speedup · ${s.totalCalls} LLM turns · ~${s.estTotalTokens.toLocaleString()} est. tokens (CSV + .xlsx in deliverables/)</small></span></summary><div class="inside">
+    <div class="card" style="margin-top:10px">
+      <svg viewBox="0 0 740 ${svgH}" style="width:100%;height:auto;display:block" role="img">
+        <line x1="190" y1="12" x2="620" y2="12" stroke="#94a3b8" />
+        <text x="190" y="9" font-size="10" fill="currentColor">0s</text>
+        <text x="620" y="9" font-size="10" fill="currentColor" text-anchor="end">${s.wallClockSec}s</text>
+        ${ganttRows}
+      </svg>
+    </div>
+    <h4>Phase Latency &amp; Parallelism Waterfall</h4>
+    <div class="wide"><table><thead><tr><th>Phase</th><th>Calls</th><th>Wall-Clock</th><th>Sum Compute</th><th>Speedup</th><th>Straggler</th><th>Est. Tokens</th></tr></thead><tbody>${phaseRows}</tbody></table></div>
+    <h4>Per-Seat Compute, Tokens &amp; Rigor</h4>
+    <div class="wide"><table><thead><tr><th>Seat &amp; Model</th><th>Turns</th><th>Retries</th><th>Compute</th><th>Est. Tokens</th><th>R2 Stances</th></tr></thead><tbody>${seatRows}</tbody></table></div>
+  </div></details>`;
+};
+
 const renderArtifactsHtml = (artifacts?: Result["artifacts"]): string => {
   if (!artifacts || (artifacts.files.length === 0 && artifacts.checks.length === 0)) return "";
   const filesList =
@@ -446,6 +496,7 @@ ${warnings(result).map((line) => p(line, "warning")).join("")}
 ${scoreboard(result)}
 <div class="answer">${rendered(answer)}</div>
 ${renderArtifactsHtml(artifacts)}
+${renderTelemetryHtml(result.telemetry)}
 ${unsure.length === 0 ? "" : `<h2>Check before you rely on it</h2><ul>${unsure.map((each) => `<li>${escape(each)}</li>`).join("")}</ul>`}
 ${
   disputed.length === 0
@@ -575,6 +626,7 @@ ${
     : ""
 }
 ${renderArtifactsHtml(artifacts)}
+${renderTelemetryHtml(result.telemetry)}
 
 ${
   rubricScores.length === 0

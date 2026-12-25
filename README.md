@@ -77,6 +77,12 @@ council start <case> --mode tribunal --preset consistency --shard --failover
 council start <case> --mode tribunal --preset accountants --failover
 council start <case> --mode tribunal --role "FDA Counsel::Regulatory approval::Reject unsupported claims" --role "Biostatistician::Trial power::Attack sample size"
 
+# Head-to-Head Blind Benchmark (Solo AIs vs. Classic Council vs. Tribunal -> CSVs, benchmark.xlsx & SVG charts)
+council benchmark <case> [--methods solo,council,tribunal] [--solo gpt,claude,gemini] [--preset <id>] [--failover]
+
+# Aggregate hard telemetry across all historical runs & benchmarks into cases/_metrics/ (.csv + all-metrics.xlsx)
+council stats
+
 # Recursive self-improvement audit (snapshots Council's own code + searches online for SOTA upgrades)
 council self-improve --failover [--focus "..."] [--no-web]
 

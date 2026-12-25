@@ -8,6 +8,23 @@ const home = process.env.FAKE_T3!;
 const [, verb, ...rest] = process.argv.slice(2);
 const target = verb === "list" ? "" : rest.shift()!;
 const flag = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+
+if (verb === "show") {
+  console.log(
+    JSON.stringify({
+      thread: {
+        threadId: target,
+        link: `https://app.t3.codes/threads/fake/${encodeURIComponent(target)}`,
+        itemCount: 8,
+        runCount: 1,
+      },
+      messages: [],
+      error: null,
+    }),
+  );
+  process.exit(0);
+}
+
 const message = verb === "list" ? "" : readFileSync(0, "utf8");
 const model = flag("--model") ?? target;
 appendFileSync(join(home, "calls.ndjson"), `${JSON.stringify({ verb, model, message })}\n`);
@@ -50,6 +67,9 @@ else {
       }
       if (key === "ruling" && path.startsWith("adjudications.")) {
         return "adopted";
+      }
+      if (key === "ranking" && Array.isArray(schema.properties?.ranking?.items?.enum)) {
+        return [...schema.properties.ranking.items.enum];
       }
       return undefined;
     });

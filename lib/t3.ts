@@ -9,7 +9,11 @@ import { nobody, resume } from "./briefs.ts";
 import type { Seat } from "./types.ts";
 
 export type Schema = Record<string, unknown>;
-export type Submission<A> = { thread: string; value: A };
+export type Submission<A> = {
+  thread: string;
+  value: A;
+  threadMeta?: { link?: string; itemCount?: number; runCount?: number };
+};
 
 type Turn = { threadId: string; status: string; error: string | null; output?: unknown };
 
@@ -50,6 +54,29 @@ const data = async <A>(args: string[], input?: string): Promise<A> => {
   }
 };
 
+/** Best-effort read of T3 thread metadata (`itemCount`, `runCount`, `link`) for hard telemetry. */
+export const inspectThreadMeta = async (
+  threadId: string,
+): Promise<{ link?: string; itemCount?: number; runCount?: number } | undefined> => {
+  try {
+    const shown = await data<{ thread?: { link?: string; itemCount?: number; runCount?: number } }>([
+      "thread",
+      "show",
+      threadId,
+      "--messages",
+      "0",
+    ]);
+    if (!shown?.thread) return undefined;
+    return {
+      link: shown.thread.link,
+      itemCount: shown.thread.itemCount,
+      runCount: shown.thread.runCount,
+    };
+  } catch {
+    return undefined;
+  }
+};
+
 /** Asks in the AI's thread, or in a new one, and waits for a result that fits `schema`. */
 export const ask = async <A>(
   root: string,
@@ -76,7 +103,8 @@ export const ask = async <A>(
       if (more === 2) throw new Error(turn.error ?? "it ended its turn twice without a result.");
       turn = await send(turn.threadId, turn.status === "waiting" ? nobody : resume);
     }
-    return { thread: turn.threadId, value: turn.output as A };
+    const threadMeta = await inspectThreadMeta(turn.threadId);
+    return { thread: turn.threadId, value: turn.output as A, ...(threadMeta ? { threadMeta } : {}) };
   } finally {
     rmSync(file, { force: true });
   }

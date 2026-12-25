@@ -8,6 +8,7 @@
 //  4. Compiles an unsigned, quote-verified `0-swarm-map.md` candidate recon map for Phase 1 panelists.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { dossierDirOf } from "./briefs.ts";
 import { compileDossierFiles, dossierFilesIn } from "./intake.ts";
 import { PRESETS } from "./presets.ts";
 import type { SessionRunner, Tools } from "./runner.ts";
@@ -165,6 +166,7 @@ export const planDossierShards = (dossierDir: string): DossierShard[] => {
 
 const buildShardWorkerBrief = (run: Run, shard: DossierShard, shardPaper: string): string => {
   const preset = PRESETS[run.preset ?? "custom"] ?? PRESETS.custom;
+  const dossier = dossierDirOf(run);
   return `[council seat]
 
 You are an ephemeral **Swarm Recon Worker** performing localized deep-inspection on **${shard.id}** (*${shard.label}*) before the main Adversarial Tribunal convenes.
@@ -173,9 +175,9 @@ ${run.perspective ? `- Perspective: ${run.perspective}\n` : ""}- Domain: ${prese
 
 # Assigned Shard & Global Cross-Reference Access
 
-1. Read \`${run.dir}/dossier/INDEX.md\` and \`${run.dir}/dossier/case.md\` first (you will need the exact \`contextId\` from \`INDEX.md\`).
+1. Read \`${dossier}/INDEX.md\` and \`${dossier}/case.md\` first (you will need the exact \`contextId\` from \`INDEX.md\`).
 2. Read your assigned shard focus paper in full: \`${shardPaper}\`.
-3. Cross-reference rule: if any clause, formula, or import in your shard refers to definitions, schedules, sheets, or modules elsewhere in \`${run.dir}/dossier\`, look them up directly inside \`${run.dir}/dossier\` so you never misread a cross-reference. Open nothing outside \`${run.dir}/dossier\` and \`${shardPaper}\`.
+3. Cross-reference rule: if any clause, formula, or import in your shard refers to definitions, schedules, sheets, or modules elsewhere in \`${dossier}\`, look them up directly inside \`${dossier}\` so you never misread a cross-reference. Open nothing outside \`${dossier}\` and \`${shardPaper}\`.
 
 # What to submit
 
@@ -236,6 +238,22 @@ export const runSwarmPreScan = async (
   const seats = runner.activeSeats();
   const dossierFiles = compileDossierFiles(dossierDir);
 
+  // Throttle per provider instance (max 1 in-flight shard worker per provider account at a time)
+  // so 8 shards across 3 providers run 3-wide across providers without bursting one subscription account.
+  const instanceQueues = new Map<string, Promise<void>>();
+  const withInstanceLock = async <T>(instance: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = instanceQueues.get(instance) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    instanceQueues.set(instance, prev.then(() => gate));
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
   const shardOutputs = await Promise.all(
     shards.map(async (shard, idx) => {
       const workerSeat = seats[idx % seats.length];
@@ -246,28 +264,10 @@ export const runSwarmPreScan = async (
       const step = `0-shard-${idx + 1}`;
       try {
         // overrideThread: null -> ephemeral isolated worker thread so panelist deliberation context stays clean!
-        const filing = await runner.get<ShardWorkerFiling>(
-          step,
-          workerSeat,
-          buildShardWorkerBrief(run, shard, shardInputPaper),
-          SHARD_FILING_SCHEMA,
-          ({ contextId, checkedScope }) =>
-            contextId.trim() !== run.contextId
-              ? "contextId does not match INDEX.md."
-              : checkedScope.trim() === ""
-                ? "checkedScope is empty."
-                : null,
-          null,
-        );
-        return { shard, findings: filing.findings };
-      } catch {
-        // If one ephemeral worker fails and a different active seat exists, try once on the next seat
-        const altSeat = seats[(idx + 1) % seats.length];
-        if (altSeat.id === workerSeat.id) return { shard, findings: [] };
-        try {
-          const filing = await runner.get<ShardWorkerFiling>(
-            `${step}-alt`,
-            altSeat,
+        const filing = await withInstanceLock(workerSeat.instance, () =>
+          runner.get<ShardWorkerFiling>(
+            step,
+            workerSeat,
             buildShardWorkerBrief(run, shard, shardInputPaper),
             SHARD_FILING_SCHEMA,
             ({ contextId, checkedScope }) =>
@@ -277,6 +277,28 @@ export const runSwarmPreScan = async (
                   ? "checkedScope is empty."
                   : null,
             null,
+          ),
+        );
+        return { shard, findings: filing.findings };
+      } catch {
+        // If one ephemeral worker fails and a different active seat exists, try once on the next seat
+        const altSeat = seats[(idx + 1) % seats.length];
+        if (altSeat.id === workerSeat.id) return { shard, findings: [] };
+        try {
+          const filing = await withInstanceLock(altSeat.instance, () =>
+            runner.get<ShardWorkerFiling>(
+              `${step}-alt`,
+              altSeat,
+              buildShardWorkerBrief(run, shard, shardInputPaper),
+              SHARD_FILING_SCHEMA,
+              ({ contextId, checkedScope }) =>
+                contextId.trim() !== run.contextId
+                  ? "contextId does not match INDEX.md."
+                  : checkedScope.trim() === ""
+                    ? "checkedScope is empty."
+                    : null,
+              null,
+            ),
           );
           return { shard, findings: filing.findings };
         } catch {
