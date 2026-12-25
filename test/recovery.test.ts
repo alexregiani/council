@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -94,4 +95,55 @@ test("a checkpoint that fails before reservation stops after one check, without 
   assert.equal(read().state, "manual");
   assert.equal(read().nextAt, undefined);
   assert.match(readFileSync(join(dir, "notifications.jsonl"), "utf8"), /Could not open checkpoint/);
+});
+
+test("offline wakeups preserve the provider budget and stop at the original deadline", async t => {
+  const { dir, read, due, fail } = fixture(t);
+  await assert.rejects(withRecovery(dir, false, false, fail));
+  let calls = 0;
+  const work = async () => { calls++; };
+  const offline = async () => { throw new Error("no connection"); };
+  for (const delay of [10, 20, 40, 40]) {
+    due();
+    await assert.rejects(withRecovery(dir, true, false, work, offline), /No provider attempt/);
+    assert.equal(read().used, 0);
+    assert.equal(read().nextAt - Date.parse(read().at), delay * 60_000);
+  }
+  assert.equal(calls, 0);
+  due();
+  await withRecovery(dir, true, false, work, async () => {});
+  assert.equal(calls, 1);
+  await assert.rejects(withRecovery(dir, false, false, fail));
+  writeFileSync(join(dir, "pause.json"), JSON.stringify({ ...read(), nextAt: Date.now() - 1, firstPause: Date.now() - WINDOW_MS }));
+  await assert.rejects(withRecovery(dir, true, false, work, offline), /expired/);
+  assert.equal(read().state, "exhausted");
+  assert.equal(calls, 1);
+});
+
+test("Linux user timer catches up and quotes paths without invoking a shell", async t => {
+  const { systemdUnits } = await import("../lib/systemd.ts");
+  const { service, timer } = systemdUnits('/home/user/100% $HOME "demo"', "/usr/bin/node");
+  assert.ok(service.includes('ExecStart="/usr/bin/node" "/home/user/100%% $$HOME \\"demo\\"/bin/council.ts" retry-due'));
+  assert.match(service, /StandardOutput=null/);
+  assert.match(timer, /Persistent=true/);
+  // Also validate both unit files with the real parser on Linux CI.
+  if (process.platform === "linux" && existsSync("/usr/bin/systemd-analyze")) {
+    const dir = mkdtempSync(join(tmpdir(), "council-timer-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const units = systemdUnits(dir, process.execPath);
+    const files = Object.entries(units).map(([ext, body]) => {
+      const path = join(dir, "council." + ext);
+      writeFileSync(path, body);
+      return path;
+    });
+    const result = spawnSync("/usr/bin/systemd-analyze", ["verify", "--man=no", ...files], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  assert.throws(() => systemdUnits("/home/user/\nExecStart=bad", "/bin/node"));
+});
+
+test("retry hints include structured Google delays, fractional seconds and HTTP dates", () => {
+  assert.equal(resetTime('{"retryDelay":"12.25s"}', now), now + 12250);
+  assert.equal(resetTime("Retry-After: 250ms", now), now + 250);
+  assert.equal(resetTime("Retry-After: Fri, 02 Jan 2026 22:12:00 GMT", now), now + 720000);
 });

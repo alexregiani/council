@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { limitKind } from "./availability.ts";
+import { limitKind, resetTime } from "./availability.ts";
 import { nobody, resume } from "./briefs.ts";
 import type { Seat } from "./types.ts";
 
@@ -16,12 +16,12 @@ export type Submission<A> = {
   threadMeta?: { link?: string; itemCount?: number; runCount?: number };
 };
 
-type Turn = { threadId: string; status: string; error: string | null; output?: unknown };
+type Turn = { threadId: string; runId?: string; reply?: string; status: string; error: string | null; output?: unknown };
 
 /** How long one turn may take, in minutes awake: timers stand still while the computer sleeps. */
 const LIMIT = 60;
 
-const t3 = (args: string[], input = ""): Promise<string> =>
+const t3 = (args: string[], input = "", timeoutMs?: number): Promise<string> =>
   new Promise((resolve, reject) => {
     const child = spawn(process.env.T3CODE_CLI_PATH ?? join(homedir(), ".t3", "bin", "t3"), args);
     let out = "";
@@ -31,10 +31,12 @@ const t3 = (args: string[], input = ""): Promise<string> =>
       minutes += 1;
       if (minutes >= LIMIT) child.kill();
     }, 60_000);
+    const timeout = timeoutMs ? setTimeout(() => child.kill("SIGKILL"), timeoutMs) : undefined;
     child.stdout.on("data", (data) => (out += data));
     child.stderr.on("data", (data) => (err += data));
     child.on("error", reject);
     child.on("close", () => {
+      clearTimeout(timeout);
       clearInterval(clock);
       if (minutes >= LIMIT) reject(new Error(`it was not done after ${LIMIT} minutes.`));
       // A turn that failed still prints what happened. Without that, T3 Code itself could not be asked.
@@ -46,14 +48,38 @@ const t3 = (args: string[], input = ""): Promise<string> =>
   });
 
 /** What a command printed, as data. Anything else it prints is T3 Code saying what is wrong. */
-const data = async <A>(args: string[], input?: string): Promise<A> => {
-  const out = await t3([...args, "--json"], input);
+const data = async <A>(args: string[], input?: string, timeoutMs?: number): Promise<A> => {
+  const out = await t3([...args, "--json"], input, timeoutMs);
   try {
     return JSON.parse(out) as A;
   } catch {
     throw new Error(out.split(/^ERROR\s*$/m).at(-1)!.trim());
   }
 };
+
+// Some T3 drivers put the reset in a separate warning. Only trust timing
+// from the failed run, and never copy a model's prose into the error log.
+export async function providerFailure(turn: Turn, now = Date.now()): Promise<string | undefined> {
+  const error = turn.error ?? "";
+  const kind = limitKind(error);
+  if (kind && kind !== "quota" && kind !== "rate") return error;
+  if (kind && resetTime(error, now)) return error;
+  const warning = (s?: string) => typeof s === "string" && s.length <= 1024 &&
+    /^(?:⚠️?\s*)?(?:individual quota reached|you(?:'ve| have) (?:hit|reached) (?:your |the )?(?:usage |rate |session |weekly |daily )?limit|rate limit (?:exceeded|reached)|too many requests)\b/i.test(s.trim());
+  let reply = turn.reply;
+  if (turn.status !== "failed" && !kind && !warning(reply)) return;
+  if (!warning(reply) && turn.runId && turn.threadId) {
+    try {
+      const shown = await data<{ messages: { role: string; runId: string; text: string }[] }>(
+        ["thread", "show", turn.threadId, "--messages", "4"], "", 10_000);
+      reply = shown.messages.findLast(m => m.role === "assistant" && m.runId === turn.runId && warning(m.text))?.text;
+    } catch { /* Preserve the original error when T3 cannot retrieve the warning. */ }
+  }
+  if (!warning(reply)) return kind ? error : undefined;
+  const reset = resetTime(reply!, now);
+  const reason = kind ? error : limitKind(reply!) === "rate" ? "Rate limit exceeded." : "Usage limit reached.";
+  return reset ? reason + " Resets at " + new Date(reset).toISOString() : reason;
+}
 
 /** Best-effort read of T3 thread metadata (`itemCount`, `runCount`, `link`) for hard telemetry. */
 export const inspectThreadMeta = async (
@@ -101,8 +127,9 @@ export const ask = async <A>(
     let turn = thread === undefined ? await start() : await send(thread, brief);
     for (let more = 0; turn.status !== "completed" || turn.output === undefined; more++) {
       // Never spend two more turns asking an exhausted account to continue.
-      if (turn.error && limitKind(turn.error)) throw new Error(turn.error);
       if (turn.status === "interrupted" || turn.status === "cancelled") throw new Error("someone stopped it.");
+      const failure = await providerFailure(turn);
+      if (failure) throw new Error(failure);
       if (more === 2) throw new Error(turn.error ?? "it ended its turn twice without a result.");
       turn = await send(turn.threadId, turn.status === "waiting" ? nobody : resume);
     }
@@ -115,5 +142,5 @@ export const ask = async <A>(
 
 /** Fails with T3 Code's own words when it is not running or does not know the project. */
 export const checkT3 = async (root: string): Promise<void> => {
-  await data(["thread", "list", "--project", root]);
+  await data(["thread", "list", "--project", root], "", 15_000);
 };

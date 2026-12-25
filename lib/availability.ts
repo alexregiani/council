@@ -40,7 +40,9 @@ export function resetTime(message: string, now: number): number | undefined {
     }
     if (seconds > 0) candidates.push(now + Math.ceil(seconds * 1000));
   }
-  for (const m of message.matchAll(/retry-after\s*:\s*(\d+)\b/gi)) candidates.push(now + Number(m[1]) * 1000);
+  for (const m of message.matchAll(/(?:retry-after|retryDelay)"?\s*:\s*"?(\d+(?:\.\d+)?)(ms|s)?\b(?!-)/gi)) {
+    candidates.push(now + Math.ceil(Number(m[1]) * (m[2]?.toLowerCase() === "ms" ? 1 : 1000)));
+  }
   for (const m of message.matchAll(/(?:resets? (?:at|on)|try again (?:at|after)|retry-after:)\s*(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?|\w{3}, \d{2} \w{3} \d{4} \d\d:\d\d:\d\d GMT)/gi)) {
     const date = Date.parse(m[1]);
     if (date > now) candidates.push(date);
@@ -59,7 +61,8 @@ export function resetTime(message: string, now: number): number | undefined {
     }
     candidates.push(+date);
   }
-  return candidates.length ? Math.max(...candidates) : undefined;
+  const valid = candidates.filter(t => Number.isFinite(t) && t <= 8.64e15);
+  return valid.length ? Math.max(...valid) : undefined;
 }
 
 export function retryTime(reason: string, now: number, firstPause: number, used: number): number | undefined {
@@ -68,5 +71,5 @@ export function retryTime(reason: string, now: number, firstPause: number, used:
   const reset = resetTime(reason, now);
   const fallback = (kind === "quota" ? 60 : kind === "offline" ? 10 : 2) * minute * 2 ** used;
   const due = reset ? reset + minute : now + fallback;
-  return due <= firstPause + WINDOW_MS ? due : undefined;
+  return due < firstPause + WINDOW_MS ? due : undefined;
 }

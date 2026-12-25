@@ -1,7 +1,7 @@
 // The real command, start to finish, with a stand-in for T3 Code's.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -284,7 +284,44 @@ test("automatic resume targets the paused run exactly once even if a newer run e
   assert.equal(calls().filter(c => c.verb === "start").length, starts + 1);
   assert.match(readFileSync(join(first, "notifications.jsonl"), "utf8"), /Report ready/);
   assert.deepEqual(JSON.parse(council("retries").stdout), []);
+  const events = JSON.parse(council("notifications").stdout);
+  assert.match(events[0].message, /Report ready/);
+  assert.equal(realpathSync(events[0].report), realpathSync(join(first, "result.html")));
   const count = calls().length;
   council("retry-due");
   assert.equal(calls().length, count);
+});
+
+test("provider reset in a separate T3 warning belongs only to the failed run and never leaks text", t => {
+  const { root, council, run } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "down"), "gpt");
+  writeFileSync(join(root, "failure-message"), "You have reached your Antigravity quota for this period.");
+  writeFileSync(join(root, "warnings.json"), JSON.stringify([
+    { role: "assistant", runId: "run", text: "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h11m32s.\n" },
+    { role: "assistant", runId: "old", text: "Individual quota reached. Resets in 23h." },
+    { role: "user", runId: "run", text: "Individual quota reached. Resets in 12h." },
+  ]));
+  const before = Date.now();
+  const result = council("start", "trip", "--require-all");
+  assert.equal(result.status, 1);
+  const p = JSON.parse(readFileSync(join(run(), "pause.json"), "utf8"));
+  assert.equal(p.nextAt >= before + 11552000 && p.nextAt <= Date.now() + 11552000, true);
+  assert.doesNotMatch(p.reason, /upgrade your subscription/);
+  assert.equal(JSON.parse(council("notifications").stdout)[0].desktop, "disabled");
+});
+
+test("scheduler test checks T3 once without dispatching a model or requiring desktop access", t => {
+  const { root, council, calls } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const queued = JSON.parse(council("scheduler", "test").stdout);
+  assert.equal(queued.status, "queued");
+  assert.equal(council("retry-due").status, 0);
+  assert.equal(council("retry-due").status, 0);
+  const status = JSON.parse(council("scheduler", "status").stdout);
+  assert.equal(status.lastTest.requestedAt, queued.requestedAt);
+  assert.equal(status.lastTest.reachable, true);
+  assert.equal(status.lastTest.desktop, "disabled");
+  assert.equal(status.heartbeat, "recent");
+  assert.deepEqual(calls().map(c => c.verb), ["list"]);
 });

@@ -1,4 +1,5 @@
-// macOS user session integration. Nothing is installed implicitly by npm or a test run.
+// User session integration. Nothing is installed implicitly by npm or a test run.
+import { linuxScheduler } from "./systemd.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -9,11 +10,12 @@ const xml = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").re
 
 export function scheduler(root: string, action = "status") {
   if (!["status", "install", "remove"].includes(action)) throw new Error("Use scheduler install, status or remove.");
+  const label = "org.council.resume." + createHash("sha256").update(root).digest("hex").slice(0, 12);
+  if (process.platform === "linux") return linuxScheduler(root, label, action);
   if (process.platform !== "darwin") {
     if (action !== "status") throw new Error("On this OS schedule 'council retry-due' every minute with your user scheduler.");
     return { backend: "external", command: "council retry-due" };
   }
-  const label = "org.council.resume." + createHash("sha256").update(root).digest("hex").slice(0, 12);
   const plist = join(homedir(), "Library", "LaunchAgents", label + ".plist");
   const domain = "gui/" + process.getuid!();
   const service = domain + "/" + label;
@@ -23,7 +25,6 @@ export function scheduler(root: string, action = "status") {
     const result = ctl(...args);
     if (result.status !== 0) throw new Error(result.stderr || result.error?.message || "launchctl failed");
   };
-  const heartbeat = join(root, "cases", "_metrics", "scheduler.json");
   if (action === "install") {
     // Prefer a stable package-manager symlink across patch-level Node upgrades.
     const node = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].find(path =>
@@ -51,16 +52,17 @@ export function scheduler(root: string, action = "status") {
     }
     rmSync(plist, { force: true });
   }
-  return { backend: "launchd", loaded: loaded(), plist, lastCheck: existsSync(heartbeat) ? JSON.parse(readFileSync(heartbeat, "utf8")) : null };
+  return { backend: "launchd", loaded: loaded(), plist };
 }
 
 export function desktopNotice(message: string) {
-  if (process.env.COUNCIL_NOTIFICATIONS === "off" || process.env.NODE_TEST_CONTEXT) return;
+  if (process.env.COUNCIL_NOTIFICATIONS === "off" || process.env.NODE_TEST_CONTEXT) return "disabled";
   if (process.platform === "darwin") {
     const result = spawnSync("/usr/bin/osascript", ["-e", "on run argv", "-e",
       'display notification (item 1 of argv) with title "Council"', "-e", "end run", message], { timeout: 5000 });
-    if (result.status !== 0) console.warn("Desktop notification unavailable. See council retries.");
-  } else if (process.platform === "linux" && process.env.DISPLAY) {
-    spawnSync("notify-send", ["Council", message], { timeout: 5000 });
+    return result.status === 0 ? "submitted" : "failed";
+  } else if (process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+    return spawnSync("notify-send", ["Council", message], { timeout: 5000 }).status === 0 ? "submitted" : "failed";
   }
+  return "unavailable";
 }

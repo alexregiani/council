@@ -3,8 +3,10 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { errorText, limitKind, MAX_RETRIES, recoveryHint, retryTime, WINDOW_MS } from "./availability.ts";
 import { writeAtomic } from "./runner.ts";
+import { holdPower, runProbe } from "./worker.ts";
 import { desktopNotice } from "./scheduler.ts";
 
+const MAX_OFFLINE_CHECKS = 36;
 const folders = ["runs", "benchmarks", "calibrations"] as const;
 type Folder = typeof folders[number];
 const runtime = () => {
@@ -15,7 +17,7 @@ const runtime = () => {
 type Pause = {
   runtime?: ReturnType<typeof runtime>;
   at: string; firstPause: number; kind: string; reason: string; command: string; hint: string;
-  used: number; nextAt?: number; state: "scheduled" | "retrying" | "manual" | "cancelled" | "exhausted";
+  offlineChecks?: number; used: number; nextAt?: number; state: "scheduled" | "retrying" | "manual" | "cancelled" | "exhausted";
 };
 const file = (dir: string) => join(dir, "pause.json");
 const read = (dir: string): Pause | undefined => existsSync(file(dir)) ? JSON.parse(readFileSync(file(dir), "utf8")) : undefined;
@@ -75,14 +77,14 @@ function notify(dir: string, message: string) {
   const text = basename(dir) + " · " + message;
   console.error(text);
   try {
-    appendFileSync(join(dir, "notifications.jsonl"), JSON.stringify({ at: new Date().toISOString(), message }) + "\n");
-    desktopNotice(text);
+    const desktop = desktopNotice(text);
+    appendFileSync(join(dir, "notifications.jsonl"), JSON.stringify({ at: new Date().toISOString(), message, desktop }) + "\n", { mode: 0o600 });
   } catch (err) {
     console.warn("Notification failed:", errorText(err));
   }
 }
 
-export async function withRecovery<T>(dir: string, automatic: boolean, disabled: boolean, work: () => Promise<T>): Promise<T> {
+export async function withRecovery<T>(dir: string, automatic: boolean, disabled: boolean, work: () => Promise<T>, checkConnection?: () => Promise<void>): Promise<T> {
   const release = claim(dir);
   try {
     if (finished(dir)) throw new Error("This checkpoint has already finished.");
@@ -99,14 +101,37 @@ export async function withRecovery<T>(dir: string, automatic: boolean, disabled:
         throw new Error("Worker and initiating T3 configurations differ.");
       }
       if (!Number.isSafeInteger(used) || used < 0 || used >= MAX_RETRIES || !Number.isFinite(firstPause) ||
-          firstPause > now || now > firstPause + WINDOW_MS) {
+          firstPause > now || now >= firstPause + WINDOW_MS) {
+        save(dir, { ...previous, state: "exhausted", nextAt: undefined });
+        notify(dir, "Automatic retry budget expired. Manual review needed.");
+        throw new Error("Retry budget expired.");
+      }
+      // An offline desktop cannot start a provider call. Keep connection probes
+      // separate from paid attempts, under the same 24-hour deadline.
+      if (checkConnection) {
+        try {
+          await checkConnection();
+        } catch {
+          const count = (previous.offlineChecks ?? 0) + 1;
+          const at = Date.now();
+          const deadline = firstPause + WINDOW_MS;
+          const nextAt = count < MAX_OFFLINE_CHECKS && at < deadline
+            ? Math.min(at + 600_000 * 2 ** Math.min(count - 1, 2), deadline) : undefined;
+          save(dir, { ...previous, at: new Date(at).toISOString(), offlineChecks: count, nextAt,
+            state: nextAt ? "scheduled" : "exhausted", hint: "Open T3 Code and check the project connection." });
+          if (!nextAt) notify(dir, "T3 remained offline. Manual review needed.");
+          else if (count === 1) notify(dir, "Waiting for T3 Code. Provider retries preserved.");
+          throw new Error("T3 unavailable. No provider attempt made.");
+        }
+      }
+      if (Date.now() >= firstPause + WINDOW_MS) {
         save(dir, { ...previous, state: "exhausted", nextAt: undefined });
         notify(dir, "Automatic retry budget expired. Manual review needed.");
         throw new Error("Retry budget expired.");
       }
       // Reserve before dispatch. A crash cannot reset the retry budget.
       used++;
-      save(dir, { ...previous, used, state: "retrying", nextAt: now + 10 * 60_000 });
+      save(dir, { ...previous, used, offlineChecks: 0, state: "retrying", nextAt: now + 10 * 60_000 });
       notify(dir, `Retry ${used}/${MAX_RETRIES} started.`);
     }
     try {
@@ -138,21 +163,42 @@ function directories(parent: string) {
   return existsSync(parent) ? readdirSync(parent, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => join(parent, d.name)) : [];
 }
 
-export function retryList(root: string) {
-  const results = [];
+function* checkpoints(root: string) {
   for (const caseDir of directories(join(root, "cases"))) {
     for (const folder of folders) {
-      for (const dir of directories(join(caseDir, folder))) {
-        if (!existsSync(file(dir)) || finished(dir)) continue;
-        try {
-          const p = read(dir)!;
-          const { name, stamp, args, command } = identify(dir);
-          results.push({ dir, name, stamp, args, command, kind: p.kind, state: p.state ?? "manual",
-            used: p.used ?? 0, nextAt: p.nextAt ? new Date(p.nextAt).toISOString() : null });
-        } catch (err) {
-          console.warn("Invalid pause file", dir, errorText(err));
-        }
-      }
+      yield* directories(join(caseDir, folder));
+    }
+  }
+}
+
+export function notifications(root: string) {
+  const events = [];
+  for (const dir of checkpoints(root)) {
+    const log = join(dir, "notifications.jsonl");
+    if (!existsSync(log)) continue;
+    const report = join(dir, basename(dirname(dir)) === "runs" ? "result.html" : "benchmark.html");
+    for (const line of readFileSync(log, "utf8").trim().split("\n")) {
+      try {
+        const { at, message, desktop } = JSON.parse(line);
+        if (typeof at === "string" && typeof message === "string")
+          events.push({ at, message, desktop: desktop ?? "unknown", log, report: existsSync(report) ? report : undefined });
+      } catch { console.warn("Malformed notification in", log); }
+    }
+  }
+  return events.sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50);
+}
+
+export function retryList(root: string) {
+  const results = [];
+  for (const dir of checkpoints(root)) {
+    if (!existsSync(file(dir)) || finished(dir)) continue;
+    try {
+      const p = read(dir)!;
+      const { name, stamp, args, command } = identify(dir);
+      results.push({ dir, name, stamp, args, command, kind: p.kind, state: p.state ?? "manual",
+        used: p.used ?? 0, offlineChecks: p.offlineChecks ?? 0, nextAt: p.nextAt ? new Date(p.nextAt).toISOString() : null });
+    } catch (err) {
+      console.warn("Invalid pause file", dir, errorText(err));
     }
   }
   return results.sort((a, b) => (a.nextAt ?? "~").localeCompare(b.nextAt ?? "~"));
@@ -176,8 +222,11 @@ export function cancelRetry(root: string, name: string, stamp?: string) {
 export async function retryDue(root: string, run: (args: string[]) => Promise<void>) {
   const metrics = join(root, "cases", "_metrics");
   mkdirSync(metrics, { recursive: true });
-  const due = retryList(root).filter(r => autoState(r) && r.nextAt && Date.parse(r.nextAt) <= Date.now());
+  const queue = retryList(root).filter(r => autoState(r) && r.nextAt);
+  const due = queue.filter(r => Date.parse(r.nextAt!) <= Date.now());
+  if (queue.length) holdPower(root, due.length > 0);
   writeAtomic(join(metrics, "scheduler.json"), JSON.stringify({ at: new Date().toISOString(), due: due.length, pid: process.pid }));
+  await runProbe(root).catch(err => console.warn("Scheduler test failed", errorText(err)));
   for (const job of due) {
     try {
       // Reconstruct arguments from the directory. Never execute the command text in pause.json.
@@ -203,4 +252,5 @@ export async function retryDue(root: string, run: (args: string[]) => Promise<vo
       }
     }
   }
+  if (due.length && retryList(root).some(r => autoState(r) && r.nextAt)) holdPower(root, false);
 }

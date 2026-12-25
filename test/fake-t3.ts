@@ -18,7 +18,7 @@ if (verb === "show") {
         itemCount: 8,
         runCount: 1,
       },
-      messages: [],
+      messages: existsSync(join(home, "warnings.json")) ? JSON.parse(readFileSync(join(home, "warnings.json"), "utf8")) : [],
       error: null,
     }),
   );

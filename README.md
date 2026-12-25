@@ -76,21 +76,35 @@ council calibrate my-case --resume
 
 ### Automatic resumption and notifications
 
-Install the scheduler once for your checkout. On macOS this registers a per-user LaunchAgent that checks for due work every minute while logged in. An overdue job runs on the next check after wake or login. The worker processes jobs serially. On other systems run `council retry-due` every minute with a user scheduler. Without a worker, queued runs remain paused until you resume them.
+Install the scheduler once for your checkout. On macOS this registers a per-user LaunchAgent that checks for due work every minute while logged in. An overdue job runs on the next check after wake or login. The worker processes jobs serially. Linux with systemd can use the same commands. On other systems run `council retry-due` every minute with a user scheduler. Without a worker, queued runs remain paused until you resume them.
 
 ```sh
 council scheduler install
+council scheduler test
 council scheduler status
+council notifications
 council retries
 council cancel-retry my-case --run 2026-12-25-185500-991
 council scheduler remove
 ```
 
-- **Timing.** The CLI saves its checkpoint and exits. Quota and rate errors schedule a retry after the latest recognized provider reset plus one minute. Supported hints include relative durations, local or UTC clocks, ISO timestamps and Retry-After. Without a recognized hint, the backoff is 1, 2 and 4 hours for quota, or 2, 4 and 8 minutes for rate limits. An unavailable T3 session on wake uses 10, 20 and 40 minutes.
-- **Limits.** Up to three automatic attempts per checkpoint within 24 hours of the first pause, including unsuccessful connection checks. Each attempt is reserved before contacting T3. Jobs beyond that window need manual attention. Oversized contexts, billing problems and unrelated failures stay manual. Detection depends on the provider error text. The timer cannot revive a stopped host chat or a run killed before saving a pause.
+- **Timing.** The CLI saves its checkpoint and exits. Quota and rate errors schedule a retry after the latest recognized provider reset plus one minute. Supported hints include relative durations, local or UTC clocks, ISO timestamps and Retry-After. Without a recognized hint, the backoff is 1, 2 and 4 hours for quota, or 2, 4 and 8 minutes for rate limits. When T3 reports a generic quota error, Council also checks the failed turn for a provider warning with a reset time. It ignores warnings from other turns and user messages.
+- **Limits.** Up to three automatic attempts per checkpoint within 24 hours of the first pause, with each attempt reserved before starting provider work. A read-only T3 connection check times out after 15 seconds. While offline, Council checks again after 10 minutes, then 20, then every 40. These checks use no provider retries and stop at 36 consecutive failures or the original 24-hour deadline, whichever comes first. Jobs beyond that window need manual attention. Oversized contexts, billing problems and unrelated failures stay manual. Detection depends on the provider error text. The timer cannot revive a stopped host chat or a run killed before saving a pause.
 - **Control.** `--no-auto-resume` leaves a pause for manual attention. Cancelling a queued retry preserves completed work. `scheduler remove` stops the worker for this checkout and leaves the queue intact. An explicit manual resume can still retry and will use the remaining automatic budget unless you pass `--no-auto-resume`. Use `--run <stamp>` on resume, benchmark --resume or calibrate --resume to choose an exact checkpoint.
-- **Notifications.** Council emits local desktop notifications on pause, retry, completion, cancellation and exhaustion. Desktop delivery depends on notification permissions. Alerts use a run timestamp without client names or provider text. The durable history is in `notifications.jsonl` next to the report. The current `pause.json` includes the error and recovery command. On Linux, desktop alerts require a graphical session and notify-send. No email, chat or webhook credentials are needed.
+- **Notifications.** Council emits local desktop notifications on pause, retry, completion, cancellation and exhaustion. Use `council notifications` or `$council notifications` in T3 to find the 50 most recent recovery events, including completed runs and report paths. Desktop delivery depends on notification permissions. A status of `submitted` only confirms the system command succeeded. Alerts use a run timestamp without client names or provider text. The durable history is in `notifications.jsonl` next to the report. The current `pause.json` includes the error and recovery command. On Linux, desktop alerts require a graphical session and notify-send. No email, chat or webhook credentials are needed.
 - **Operational requirements.** Keep T3 signed in and reachable by the worker. Use a trusted local checkout and Node installation. The launch agent runs that checkout's code as your account. Remove the agent before moving the checkout or replacing its Node installation. T3 threads must remain available for resumed conversations. If a run completes with reduced coverage, its report lists the missing reviewers and there is no outstanding pause.
+
+#### Check the background worker
+
+Run `council scheduler test` to queue a single diagnostic. The next worker invocation checks the registered T3 project and submits a desktop test alert without calling a model. Match the request timestamp with `lastTest.requestedAt` in `council scheduler status`. Look for `reachable: true` and a recent heartbeat. A busy worker can delay the test. Check `council notifications` for recovery events if the OS hides banners.
+
+On macOS, `council scheduler stay-awake` enables AC-only sleep prevention for pending retries in this checkout. While waiting, the worker renews a 90-second assertion every minute. During a retry the assertion follows the worker process for up to 24 hours. Run `council scheduler allow-sleep` to stop future assertions. These settings leave the display and battery sleep policy alone. Logging out, closing the lid or turning the Mac off can still interrupt processing.
+
+#### Running while your laptop is off
+
+Use an always-on Linux host with a registered T3 project, working provider logins and the same local checkout for both starting and resuming reviews. Set up `council scheduler install` there. This creates a [persistent systemd user timer](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html) for that checkout. Use `council scheduler status` to check `loaded` and `linger`. To keep a user manager running after logout, the host administrator can enable [lingering](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html) with `loginctl enable-linger "$USER"`. Council leaves that account-wide setting unchanged. Ensure T3 itself also stays available after logout. Test the worker before relying on it.
+
+The scheduler does not transfer cases, credentials or existing threads between machines. Keep your active run on its original host. Removing the timer leaves lingering and running reviews unchanged.
 
 ### Configure tiers or a fourth provider
 

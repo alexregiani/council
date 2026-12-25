@@ -15,7 +15,8 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { scheduler } from "../lib/scheduler.ts";
-import { cancelRetry, retryDue, retryList, withRecovery } from "../lib/recovery.ts";
+import { requestProbe, setPower, workerStatus } from "../lib/worker.ts";
+import { cancelRetry, notifications, retryDue, retryList, withRecovery } from "../lib/recovery.ts";
 import { errorText } from "../lib/availability.ts";
 import { evaluate, MIN_CASES, readObservations } from "../lib/learning.ts";
 import { exportVerifiedArtifacts } from "../lib/artifacts.ts";
@@ -94,9 +95,12 @@ COMMANDS
   council plan <case> [options]         Preview model tiers, effort and reasons locally without calling providers
   council start <case> [options]        Build locked dossier (.docx/.xlsx/.pdf/code/images) & run all rounds
   council resume <case> [--run <stamp>] Resume a checkpoint after provider reset, defaulting to the latest run
+  council notifications                  Read the 50 latest local recovery events and report paths
+  council scheduler test                 Queue a worker test with T3 and a desktop alert (no model calls)
+  council scheduler stay-awake|allow-sleep  Control AC-only sleep prevention for pending retries on macOS
   council retries                        List paused runs and scheduled retry times
   council cancel-retry <case> --run <stamp>  Cancel automatic retry and keep checkpoints
-  council scheduler install|status|remove    Manage the macOS user LaunchAgent
+  council scheduler install|status|remove    Manage a macOS LaunchAgent or Linux systemd user timer
   council retry-due                      Run due jobs once (for external schedulers)
   council calibrate <case> [--mode ...] Compare eligible tiers blindly. Uses multiple paid panels. No high-risk trials
   council router                        Review learned choices and export cases/_metrics/routing.csv
@@ -442,20 +446,9 @@ const resume = async (name: string, selected?: string, automatic = false, disabl
   await carryOut(run, automatic, disabled);
 };
 
-const checkOnWake = async () => {
-  try {
-    await checkT3(root);
-  } catch (err) {
-    throw new Error("T3 offline: " + errorText(err));
-  }
-};
-
 const carryOut = async (run: Run, automatic = false, disabled = false): Promise<void> => {
   try {
-    await withRecovery(run.dir, automatic, disabled, async () => {
-      if (automatic) await checkOnWake();
-      await executeRun(run);
-    });
+    await withRecovery(run.dir, automatic, disabled, () => executeRun(run), () => checkT3(root));
   } catch (error) {
     throw new Error(`\n${failed(run.title, errorText(error))}`);
   }
@@ -684,8 +677,15 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
   if (values["dry-run"] && !["plan", "start", "self-improve"].includes(command)) {
     throw new Error("Use council plan <case> to preview model selection without launching provider threads.");
   }
+  if (command === "notifications") {
+    console.log(JSON.stringify(notifications(root), null, 2));
+    return;
+  }
   if (command === "scheduler") {
-    console.log(JSON.stringify(scheduler(root, name), null, 2));
+    const result = name === "test" ? requestProbe(root)
+      : name === "stay-awake" || name === "allow-sleep" ? setPower(root, name === "stay-awake")
+      : { ...scheduler(root, name), ...workerStatus(root) };
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
   if (command === "retry-due") return retryDue(root, argv => main(argv, true));
@@ -743,7 +743,6 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
     const { result } = await withRecovery(benchDir, automatic, values["no-auto-resume"], async () => {
       if (values.resume) {
         seatsConfig = JSON.parse(readFileSync(join(benchDir, "routing.json"), "utf8")).contenders;
-        if (automatic) await checkOnWake();
       }
       return runBenchmarkSuite({
         root, benchDir,
@@ -768,7 +767,7 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
         resume: values.resume,
         note: (line) => console.log(`[bench] ${line}`),
       });
-    });
+    }, () => checkT3(root));
     if (calibration) {
       console.log(`Calibration complete. ${benchDir}\nUse council router to inspect scores and recommendations.`);
       return;
