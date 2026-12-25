@@ -33,6 +33,7 @@ const makeIssue = (over: Partial<TribunalIssue> = {}): TribunalIssue => ({
   boardVotes: [],
   peerCounts: { verify: 0, strengthen: 0, challenge: 0, support: 0, amend: 0, oppose: 0, missing: 0 },
   status: "UNREVIEWED",
+  minorityProof: false,
   supportScore: 0,
   disagreementScore: 0,
   ...over,

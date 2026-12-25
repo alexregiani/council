@@ -348,6 +348,7 @@ const SELF_AUDIT_MAPPINGS: { src: string; dest: string }[] = [
   { src: "test", dest: "test" },
   { src: "seats.json", dest: "seats.json" },
   { src: "package.json", dest: "package.json" },
+  { src: "tsconfig.json", dest: "tsconfig.json" },
   { src: "AGENTS.md", dest: "AGENTS.md" },
   { src: "README.md", dest: "README.md" },
   // Map out of hidden `.agents/` so `buildDossier()` includes SKILL.md without dot-folder filtering
