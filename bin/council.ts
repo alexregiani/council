@@ -16,7 +16,7 @@ import { exportVerifiedArtifacts } from "../lib/artifacts.ts";
 import { deliver, failed } from "../lib/briefs.ts";
 import { hold } from "../lib/council.ts";
 import { buildDossier, readCase } from "../lib/intake.ts";
-import { parseAssignments, parseRoleSpec, PRESETS, resolveRoles } from "../lib/presets.ts";
+import { parseAssignments, parseRoleSpec, PRESETS, type PresetGroup, resolvePresetId, resolveRoles } from "../lib/presets.ts";
 import { blackboardText, page, text, tribunalPage, tribunalText } from "../lib/report.ts";
 import { createCliTools, loadOrCreateState, validateRoster, writeAtomic } from "../lib/runner.ts";
 import { checkT3 } from "../lib/t3.ts";
@@ -34,6 +34,7 @@ type SeatsConfig = {
 const showPresets = (): void => {
   const out = Object.values(PRESETS).map((p) => ({
     id: p.id,
+    group: p.group,
     name: p.name,
     domain: p.domain,
     roles: p.roles.map((r, idx) => ({ index: idx + 1, key: r.key ?? `role-${idx + 1}`, title: r.title })),
@@ -41,11 +42,25 @@ const showPresets = (): void => {
   console.log(JSON.stringify({ presets: out }, null, 2));
 };
 
+const GROUP_LABELS: Record<PresetGroup, string> = {
+  core: "Core Domain Panels",
+  delivery: "Product & Engineering Delivery Panels",
+  studio: "Studio Deal, Operations & Brand Panels",
+  meta: "Meta & Custom Panels",
+};
+
 const showHelp = (): void => {
-  const presetLines = Object.values(PRESETS).map((p) => {
-    const keys = p.roles.map((r) => r.key ?? r.title).join(", ");
-    return `  ${p.id.padEnd(15)} ${p.name}  [roles: ${keys}]`;
-  });
+  const groups: PresetGroup[] = ["core", "delivery", "studio", "meta"];
+  const presetSections = groups
+    .map((g) => {
+      const items = Object.values(PRESETS).filter((p) => p.group === g);
+      const lines = items.map((p) => {
+        const keys = p.roles.map((r) => r.key ?? r.title).join(", ");
+        return `    ${p.id.padEnd(15)} ${p.name}  [roles: ${keys}]`;
+      });
+      return `  ${GROUP_LABELS[g]}:\n${lines.join("\n")}`;
+    })
+    .join("\n\n");
   console.log(`Council — Multi-Provider Deliberation & Adversarial Tribunal for T3 Code
 
 MODES
@@ -62,12 +77,12 @@ COMMANDS
   council help  (or --help / -h)        Show this cheat sheet
 
 PRESETS & ASSIGNABLE ROLE KEYS  (--preset <id>  |  --assign <seatId>=<roleKey>)
-${presetLines.join("\n")}
+${presetSections}
 
 KEY OPTIONS
   --mode council|tribunal               Choose deliberation mode (default: council)
-  --preset <id>                         Use a specialist role preset from the list above
-  --perspective "<text>"                Lock client/stakeholder perspective (e.g. "Supplier", "Series B CFO")
+  --preset <id>                         Use any specialist role preset above (aliases like quote/sow/mvp/copy/tax work)
+  --perspective "<text>"                Lock client/stakeholder perspective (e.g. "Supplier", "Series A Founder")
   --role "Title::Lens::Mandate"         Add custom specialist roles (repeatable)
   --assign <seatId>=<role>              Pin a specific AI to a role key, 1..N index, or custom spec (repeatable)
   --pin-roles                           Keep preset roles in seats.json order (1..N) instead of shuffling
@@ -87,9 +102,11 @@ EXPORTED OUTPUTS (in cases/<name>/runs/<timestamp>/)
 
 EXAMPLES
   # In T3 Code: type "$council" + Enter for clickable choice cards, or "$council help" for this guide
+  council start deal-sow --mode tribunal --preset proposal --perspective "Software Studio" --failover
+  council start client-app --mode tribunal --preset rescue --shard --failover
+  council start docs-sync --mode tribunal --preset consistency --shard --failover
   council start msa --mode tribunal --preset lawyers --perspective "Supplier" --failover
   council start q4 --mode tribunal --preset accountants --assign gpt=forensic --assign claude=gaap --shard --failover
-  council start billing --quick --failover
   council self-improve --failover --focus "Reduce latency"
 `);
 };
@@ -191,7 +208,7 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
     throw new Error(`Unknown mode "${rawMode}". Use "council" or "tribunal".`);
   }
   const mode: Mode = rawMode;
-  const preset = opts.preset ?? parsed.preset;
+  const preset = resolvePresetId(opts.preset ?? parsed.preset);
   const perspective = opts.perspective ?? parsed.perspective;
   const cliRoles = opts.roles.map((raw, i) => parseRoleSpec(raw, i));
   const customRoles = cliRoles.length > 0 ? cliRoles : parsed.customRoles;
@@ -498,7 +515,7 @@ const main = async (): Promise<void> => {
   }
   if (name !== undefined && command === "resume") return resume(name);
   throw new Error(
-    "Usage: node bin/council.ts start <case> [--mode council|tribunal] [--preset lawyers|accountants|implementation|strategy|self-improve|custom] [--perspective \"...\"] [--role \"Title::Lens::Mandate\"] [--assign <seat>=<role>] [--pin-roles] [--arbiter <seatId>] [--seats-file <path>] [--shard] [--no-verify] [--web] [--failover] [--quick] [--no-rubric], or: self-improve [--focus \"...\"] [--no-web] [--failover] [--shard], resume <case>, presets, install-global",
+    `Usage: node bin/council.ts start <case> [--mode council|tribunal] [--preset <${Object.keys(PRESETS).join("|")}>] [--perspective "..."] [--role "Title::Lens::Mandate"] [--assign <seat>=<role>] [--pin-roles] [--arbiter <seatId>] [--seats-file <path>] [--shard] [--no-verify] [--web] [--failover] [--quick] [--no-rubric], or: self-improve [--focus "..."] [--no-web] [--failover] [--shard], resume <case>, presets, install-global, help`,
   );
 };
 

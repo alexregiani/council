@@ -42,7 +42,7 @@ Best for decisions, plans, writing, or open-ended problems:
 ### 2. Adversarial Tribunal (`--mode tribunal` — Orthogonal Specialists + Blackboard Synthesis)
 Best for **3 lawyers revising a contract**, **3 accountants auditing numbers**, **3 engineers red-teaming an implementation**, or **any custom specialist panel** where combining the best surviving fixes beats picking one draft:
 0. **Optional Sharded Swarm Pre-Scan (`--shard`):** Splits huge contracts, multi-sheet workbooks, or multi-file codebases along semantic boundaries into ephemeral worker threads first, preventing "lost-in-the-middle" blind spots.
-1. **Blind discovery under orthogonal roles (up to 12 findings/seat):** Built-in presets (`lawyers`, `accountants`, `implementation`, `strategy`) or custom `--role` seats — with optional `--assign gpt=forensic --assign claude=gaap` or `--pin-roles` to match specific models to specific strengths.
+1. **Blind discovery under orthogonal roles (up to 12 findings/seat):** 14 built-in presets across core domains (`lawyers`, `accountants`, `implementation`, `strategy`), product & engineering delivery (`discovery`, `rescue`, `ai-workflow`, `devops`), studio deal/ops/brand gates (`proposal`, `consistency`, `brand`, `cross-border`), and meta/custom (`self-improve`, `custom`) — or bespoke `--role` seats, with optional `--assign gpt=forensic --assign claude=gaap` or `--pin-roles` to match specific models to specific strengths.
 2. **Anonymized grounded cross-examination:** Every peer claim is cross-examined as `challenge`, `strengthen`, or `verify` (requiring dossier proof for every stance) plus a **second-order conflict hunt**.
 3. **Selective evidence-gated rebuttal:** Authors defend, refine, or concede contested claims with concrete proof, vote on Round-2 conflicts, and file non-negotiable dissents.
 4. **Proof-Over-Plurality Decoupled Arbiter + Human Escalation Cards:** An isolated 4th judge model enforces **Proof-Over-Plurality** (an unrefuted 1-seat calculation or clause proof overrides a 2-seat majority opinion), grades a **4-axis Epistemic Rigor Rubric (1–5)**, synthesizes one deliverable, and surfaces **Option A vs. Option B Human Decision Cards**.
@@ -66,8 +66,11 @@ Open the **Council** project in T3 Code (or run `node bin/council.ts install-glo
 # Classic peer-rated Council (add --quick for opt-in Round-2 early exit on unanimous high-confidence consensus)
 council start <case> [--web] [--failover] [--quick]
 
-# Adversarial Tribunal with domain preset or custom roles (add --no-rubric to omit 4-axis rubric on huge runs)
+# Adversarial Tribunal with any of the 14 domain presets or custom roles
 council start <case> --mode tribunal --preset lawyers --perspective "Supplier" --failover
+council start <case> --mode tribunal --preset proposal --perspective "Software Studio" --failover
+council start <case> --mode tribunal --preset rescue --shard --failover
+council start <case> --mode tribunal --preset consistency --shard --failover
 council start <case> --mode tribunal --preset accountants --failover
 council start <case> --mode tribunal --role "FDA Counsel::Regulatory approval::Reject unsupported claims" --role "Biostatistician::Trial power::Attack sample size"
 

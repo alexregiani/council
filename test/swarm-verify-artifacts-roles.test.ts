@@ -8,7 +8,7 @@ import * as XLSX from "xlsx";
 import { extract } from "../lib/extract.ts";
 import { exportVerifiedArtifacts } from "../lib/artifacts.ts";
 import { buildDossier, readCase } from "../lib/intake.ts";
-import { parseAssignments, resolveRoles } from "../lib/presets.ts";
+import { parseAssignments, PRESETS, resolvePresetId, resolveRoles } from "../lib/presets.ts";
 import { tribunalPage, tribunalText } from "../lib/report.ts";
 import { verifySynthesisFlaw } from "../lib/rigor.ts";
 import { planDossierShards } from "../lib/swarm.ts";
@@ -340,8 +340,79 @@ test("council help and --help exit 0 with readable guide of modes, presets, role
     assert.equal(out.status, 0, out.stderr);
     assert.match(out.stdout, /MODES/);
     assert.match(out.stdout, /PRESETS & ASSIGNABLE ROLE KEYS/);
+    assert.match(out.stdout, /Product & Engineering Delivery Panels:/);
+    assert.match(out.stdout, /Studio Deal, Operations & Brand Panels:/);
+    assert.match(out.stdout, /proposal\s+Fixed-Price Proposal/);
+    assert.match(out.stdout, /rescue\s+Codebase Rescue/);
+    assert.match(out.stdout, /consistency\s+Cross-Document Source-of-Truth/);
     assert.match(out.stdout, /--assign/);
     assert.match(out.stdout, /--shard/);
     assert.match(out.stdout, /deliverables\//);
   }
+});
+
+test("all 14 built-in presets, delivery/studio role keys, friendly aliases, and unknown-preset guard work cleanly", () => {
+  const expectedIds = [
+    "lawyers",
+    "accountants",
+    "implementation",
+    "strategy",
+    "discovery",
+    "rescue",
+    "ai-workflow",
+    "devops",
+    "proposal",
+    "consistency",
+    "brand",
+    "cross-border",
+    "self-improve",
+    "custom",
+  ];
+  assert.deepEqual(Object.keys(PRESETS), expectedIds);
+
+  for (const preset of Object.values(PRESETS)) {
+    assert.equal(preset.roles.length, 3, `${preset.id} should define 3 orthogonal roles`);
+    const keys = preset.roles.map((r) => r.key);
+    assert.equal(new Set(keys).size, 3, `${preset.id} role keys must be unique`);
+    for (const role of preset.roles) {
+      assert.ok(role.key && /^[a-z]+$/.test(role.key), `invalid role key "${role.key}" in ${preset.id}`);
+      assert.ok(role.title.length > 5);
+      assert.ok(role.lens.length > 20);
+      assert.ok(role.falsificationMandate.length > 20);
+    }
+  }
+
+  // Friendly aliases resolve to canonical preset IDs
+  assert.equal(resolvePresetId("quote"), "proposal");
+  assert.equal(resolvePresetId("sow"), "proposal");
+  assert.equal(resolvePresetId("vibe-code"), "rescue");
+  assert.equal(resolvePresetId("mvp"), "discovery");
+  assert.equal(resolvePresetId("workflow"), "ai-workflow");
+  assert.equal(resolvePresetId("hardening"), "devops");
+  assert.equal(resolvePresetId("drift"), "consistency");
+  assert.equal(resolvePresetId("case-study"), "brand");
+  assert.equal(resolvePresetId("international"), "cross-border");
+  assert.throws(() => resolvePresetId("not-a-real-preset"), /Unknown preset "not-a-real-preset"/);
+
+  const seats: Seat[] = [
+    { id: "gpt", name: "GPT", instance: "codex", model: "gpt", options: {} },
+    { id: "claude", name: "Claude", instance: "claude", model: "claude", options: {} },
+    { id: "gemini", name: "Gemini", instance: "antigravity", model: "gemini", options: {} },
+  ];
+
+  const dealRoles = resolveRoles(seats, {
+    preset: "sow",
+    assignments: { gpt: "margin", claude: "promises", gemini: "scope" },
+  })!;
+  assert.equal(dealRoles.gpt.key, "margin");
+  assert.equal(dealRoles.claude.key, "promises");
+  assert.equal(dealRoles.gemini.key, "scope");
+
+  const rescueRoles = resolveRoles(seats, {
+    preset: "rescue",
+    assignments: { gpt: "exposure", claude: "triage", gemini: "product" },
+  })!;
+  assert.equal(rescueRoles.gpt.key, "exposure");
+  assert.equal(rescueRoles.claude.key, "triage");
+  assert.equal(rescueRoles.gemini.key, "product");
 });
