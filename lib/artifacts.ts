@@ -13,15 +13,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Marked } from "marked";
 import * as XLSX from "xlsx";
+import { toCsv } from "./telemetry.ts";
 import { writeAtomic } from "./runner.ts";
 import type { ArtifactCheck, ExportedArtifacts } from "./types.ts";
 
-type ParsedTable = {
-  heading: string;
-  slug: string;
-  headers: string[];
-  rows: string[][];
-};
+import { journalPolicy, verifyJournalBalance, type ParsedTable } from "./journal.ts";
+export { parseAccountingAmount, verifyJournalBalance, type JournalFormat } from "./journal.ts";
 
 const slugify = (text: string, fallback: string): string =>
   text
@@ -88,8 +85,7 @@ export const extractMarkdownTables = (markdown: string): ParsedTable[] => {
         i += 2;
         while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
           const cells = splitTableRow(lines[i]);
-          const normalized = headers.map((_, idx) => cells[idx] ?? "");
-          rows.push(normalized);
+          rows.push(cells);
           i++;
         }
         i--;
@@ -108,62 +104,6 @@ export const extractMarkdownTables = (markdown: string): ParsedTable[] => {
   return tables;
 };
 
-const toCsv = (headers: string[], rows: string[][]): string => {
-  const esc = (v: string) => (/[",\n\r]/.test(v) ? `"${v.replaceAll('"', '""')}"` : v);
-  return [headers.map(esc).join(","), ...rows.map((r) => r.map(esc).join(","))].join("\n") + "\n";
-};
-
-/** Parse accounting numbers like `$1,234.50`, `(450.00)`, `-120`, `—`, or empty strings. */
-export const parseAccountingAmount = (raw: string): number | null => {
-  const clean = raw.trim();
-  if (clean === "" || /^[-—–n/a]+$/i.test(clean)) return 0;
-  const isParenNeg = /^\(.*\)$/.test(clean);
-  const stripped = clean
-    .replace(/^\(|\)$/g, "")
-    .replace(/[$€£¥,\s]/g, "")
-    .trim();
-  if (!/^[+-]?\d+(?:\.\d+)?$/.test(stripped)) return null;
-  const num = Number(stripped);
-  return Number.isFinite(num) ? (isParenNeg ? -Math.abs(num) : num) : null;
-};
-
-/** Check `∑ Debits === ∑ Credits` on any table with Debit and Credit columns (skipping Total summary rows). */
-export const verifyJournalBalance = (table: ParsedTable): ArtifactCheck | null => {
-  const debitIdx = table.headers.findIndex((h) => /\bdebit\b|^dr$/i.test(h));
-  const creditIdx = table.headers.findIndex((h) => /\bcredit\b|^cr$/i.test(h));
-  if (debitIdx === -1 || creditIdx === -1) return null;
-
-  let debits = 0;
-  let credits = 0;
-  let countedRows = 0;
-
-  for (const row of table.rows) {
-    // Skip explicit summary "Total" rows so we don't double-count
-    if (row.some((cell, idx) => idx !== debitIdx && idx !== creditIdx && /^\s*total\b/i.test(cell))) {
-      continue;
-    }
-    const d = parseAccountingAmount(row[debitIdx] ?? "");
-    const c = parseAccountingAmount(row[creditIdx] ?? "");
-    if (d === null || c === null) continue;
-    if (d !== 0 || c !== 0) countedRows++;
-    debits += d;
-    credits += c;
-  }
-
-  if (countedRows === 0) return null;
-  const diff = Math.abs(debits - credits);
-  const passed = diff < 0.01;
-  const fmt = (n: number) => n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return {
-    kind: "journal_balance",
-    target: table.heading,
-    passed,
-    detail: passed
-      ? `Journal entries balance across ${countedRows} line(s): Debits ${fmt(debits)} = Credits ${fmt(credits)}.`
-      : `Journal imbalance detected in "${table.heading}": Debits ${fmt(debits)} vs Credits ${fmt(credits)} (difference ${fmt(diff)}).`,
-  };
-};
-
 const safeHtmlRenderer = new Marked({
   gfm: true,
   renderer: {
@@ -176,7 +116,9 @@ export const exportVerifiedArtifacts = (
   runDir: string,
   title: string,
   answerMarkdown: string,
+  task = "",
 ): ExportedArtifacts => {
+  const journal = journalPolicy(task);
   const outDir = join(runDir, "deliverables");
   mkdirSync(outDir, { recursive: true });
 
@@ -199,7 +141,7 @@ export const exportVerifiedArtifacts = (
         tbl.headers,
         ...tbl.rows.map((r) =>
           r.map((cell) => {
-            if (/^[+-]?\d+(?:\.\d+)?$/.test(cell.trim())) return Number(cell.trim());
+            if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(cell) && cell.replace(/\D/g, "").length <= 15) return Number(cell);
             return cell;
           }),
         ),
@@ -210,7 +152,7 @@ export const exportVerifiedArtifacts = (
       usedSheetNames.add(sheetName);
       XLSX.utils.book_append_sheet(workbook, sheet, sheetName);
 
-      const journalCheck = verifyJournalBalance(tbl);
+      const journalCheck = verifyJournalBalance(tbl, journal.format);
       if (journalCheck) checks.push(journalCheck);
     }
 
@@ -224,6 +166,11 @@ export const exportVerifiedArtifacts = (
       passed: true,
       detail: `Exported ${tables.length} structured table(s) to Excel (${xlsxRel}) and CSV.`,
     });
+  }
+
+  if (journal.required && !checks.some(c => c.kind === "journal_balance")) {
+    checks.push({ kind: "journal_balance", target: "deliverable", passed: false,
+      detail: "Required journal missing. Supply a Markdown table with Debit and Credit columns." });
   }
 
   // 2. Fenced Diffs / Patches & Code Syntax Verification
@@ -256,27 +203,24 @@ export const exportVerifiedArtifacts = (
         });
       }
     } else if (["js", "javascript", "mjs", "ts", "typescript"].includes(lang)) {
-      // Only syntax-check complete blocks (skip tiny 1-line pseudo-snippets containing `...`)
-      if (!body.includes("...") && body.trim().split("\n").length >= 2) {
-        codeBlockIdx++;
-        const ext = lang.startsWith("ts") ? "ts" : "mjs";
-        const tmp = mkdtempSync(join(tmpdir(), "council-syntax-"));
-        const snippetFile = join(tmp, `snippet.${ext}`);
-        try {
-          writeFileSync(snippetFile, body);
-          const check = spawnSync(process.execPath, ["--check", snippetFile], { encoding: "utf8" });
-          checks.push({
-            kind: "code_syntax",
-            target: `${lang.toUpperCase()} block #${codeBlockIdx}`,
-            passed: check.status === 0,
-            detail:
-              check.status === 0
-                ? `Valid ${lang.toUpperCase()} syntax (node --check).`
-                : `Syntax error: ${(check.stderr || "").split("\n").slice(0, 2).join(" ").trim()}`,
-          });
-        } finally {
-          rmSync(tmp, { recursive: true, force: true });
-        }
+      codeBlockIdx++;
+      const ext = lang === "ts" || lang === "typescript" ? "ts" : "mjs";
+      const tmp = mkdtempSync(join(tmpdir(), "council-syntax-"));
+      const snippetFile = join(tmp, `snippet.${ext}`);
+      try {
+        writeFileSync(snippetFile, body);
+        const check = spawnSync(process.execPath, ["--check", snippetFile], { encoding: "utf8" });
+        checks.push({
+          kind: "code_syntax",
+          target: `${lang.toUpperCase()} block #${codeBlockIdx}`,
+          passed: check.status === 0,
+          detail:
+            check.status === 0
+              ? `Valid ${lang.toUpperCase()} syntax (node --check).`
+              : `Syntax error: ${(check.stderr || "").split("\n").slice(0, 2).join(" ").trim()}`,
+        });
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
       }
     }
   }

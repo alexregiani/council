@@ -1,10 +1,15 @@
 // The real command, start to finish, with a stand-in for T3 Code's.
+import { separateArbiter } from "./stand-in.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import * as XLSX from "xlsx";
+import { aggregateWorkspaceStats } from "../lib/benchmark.ts";
+import { compileRunTelemetry } from "../lib/telemetry.ts";
+import { page } from "../lib/report.ts";
 
 const project = dirname(import.meta.dirname);
 
@@ -48,6 +53,15 @@ test("a council that stopped says why, and carries on without asking anything tw
   assert.equal(status, 1);
   assert.match(stderr, /stopped without a result.+The provider is down\..+council\.ts resume trip/s);
   assert.equal(asked("one of 3 independent reviewers"), 3);
+  const savedRun = join(run(), "run.json");
+  const original = readFileSync(savedRun, "utf8");
+  const modified = JSON.parse(original);
+  modified.seats.reverse();
+  writeFileSync(savedRun, JSON.stringify(modified));
+  const count = calls().length;
+  assert.match(council("resume", "trip").stderr, /assignments changed/);
+  assert.equal(calls().length, count);
+  writeFileSync(savedRun, original);
 
   rmSync(join(root, "down"));
   assert.match(council("resume", "trip").stdout, /The council has finished "Trip"/);
@@ -71,7 +85,7 @@ test("an AI the others went on without does not come back halfway", () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-test("a mistake gets one plain line and leaves nothing behind", () => {
+test("rejected input records an exclusion without creating a resumable run", () => {
   const { root, council } = setUp();
   assert.match(council("start").stderr, /^Usage:/);
   assert.match(council("start", "nowhere").stderr, /^Write .+case\.md first\. It holds the task\.\n$/);
@@ -79,7 +93,10 @@ test("a mistake gets one plain line and leaves nothing behind", () => {
   mkdirSync(join(root, "cases", "trip", "sources"));
   writeFileSync(join(root, "cases", "trip", "sources", "deck.key"), Buffer.from([0, 1, 2]));
   assert.match(council("start", "trip").stderr, /^deck\.key can't be read\. Save it as PDF or text and start again\.\n$/);
-  assert.ok(!existsSync(join(root, "cases", "trip", "runs")));
+  const runs = join(root, "cases", "trip", "runs");
+  const dir = join(runs, readdirSync(runs)[0]);
+  assert.deepEqual(readdirSync(dir), ["trial.json"]);
+  assert.equal(JSON.parse(readFileSync(join(dir, "trial.json"), "utf8")).at(-1).state, "excluded");
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -181,6 +198,7 @@ test("quota during cross-examination or verification cannot remove a high-risk r
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, "failure-message"), "Individual quota reached");
   writeFileSync(join(root, "down"), 'thread-of-claude.*"reviews"');
+  separateArbiter(root);
   const first = council("start", "trip", "--mode", "tribunal", "--preset", "lawyers", "--failover");
   assert.equal(first.status, 1, first.stdout);
   assert.match(first.stderr, /2-crossexam/);
@@ -324,4 +342,312 @@ test("scheduler test checks T3 once without dispatching a model or requiring des
   assert.equal(status.lastTest.desktop, "disabled");
   assert.equal(status.heartbeat, "recent");
   assert.deepEqual(calls().map(c => c.verb), ["list"]);
+});
+
+const load = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+
+test("a rejected, unchanged accounting draft cannot be certified as repaired", t => {
+  const { root, council, run } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  separateArbiter(root);
+  writeFileSync(join(root, "bad-repair"), "");
+  writeFileSync(join(root, "cases/trip/case.md"), "# Reconcile debits of 100 and 10 against a credit of 110.");
+  const response = council("start", "trip", "--mode", "tribunal", "--preset", "accountants");
+  assert.equal(response.status, 0, response.stderr);
+  const result = load(join(run(), "result.json"));
+  assert.equal(result.verification.approvals, 0);
+  assert.equal(result.verification.fatalRegressionsReported.length, 3);
+  assert.equal(result.verification.status, "pending_review");
+  assert.match(result.verification.reasons.join(" "), /No substantive change.*failed deterministic/);
+  assert.match(response.stderr, /Human review required/);
+  assert.doesNotMatch(readFileSync(join(run(), "result.html"), "utf8"), /pill-ok">POST-SYNTHESIS/);
+  assert.equal(result.telemetry.steps.at(-1).step, "6-repair");
+});
+
+test("benchmark resume refuses altered answers, configuration and judge filings and only redispatches missing work", t => {
+  const { root, council, calls } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "down"), 'gpt.*"ranking"');
+  writeFileSync(join(root, "failure-message"), "Quota reached. Resets in 2h.");
+  const failed = council("benchmark", "trip", "--methods", "solo", "--solo", "gpt,claude", "--judge-order", "single", "--no-auto-resume");
+  assert.equal(failed.status, 1, failed.stdout);
+  const parent = join(root, "cases/trip/benchmarks");
+  const dir = join(parent, readdirSync(parent)[0]);
+  const judges = readdirSync(join(dir, "steps")).filter(f => f.startsWith("judge-"));
+  assert.equal(judges.length, 2);
+  const turns = () => calls().filter(c => c.verb === "start" || c.verb === "send").length;
+  const before = turns();
+  const resume = () => council("benchmark", "trip", "--resume", "--no-auto-resume");
+  for (const file of ["contenders/solo-gpt/answer.md", "routing.json", "steps/" + judges[0]]) {
+    const path = join(dir, file);
+    const old = readFileSync(path, "utf8");
+    writeFileSync(path, file.endsWith(".md") ? "Changed during interruption" : JSON.stringify({ ...JSON.parse(old), edited: true }));
+    const refused = resume();
+    assert.equal(refused.status, 1, refused.stdout);
+    assert.match(refused.stderr, /changed|mismatch/);
+    assert.equal(turns(), before);
+    writeFileSync(path, old);
+  }
+  rmSync(join(root, "down"));
+  const completed = resume();
+  assert.equal(completed.status, 0, completed.stderr);
+  assert.equal(turns(), before + 1);
+  const result = load(join(dir, "benchmark.json"));
+  assert.equal(result.startedAtIso, result.provenance.attempts[0]);
+  assert.equal(result.provenance.attempts.length, 4);
+  assert.ok(Date.parse(result.startedAtIso) <= Date.parse(load(join(dir, "contenders/solo-gpt/telemetry.json")).startedAtIso));
+  assert.equal(result.execution.t3Turns, turns());
+  assert.equal(result.execution.cost, null);
+  assert.equal(result.judgeTelemetry.steps.length, 4);
+  const book = XLSX.read(readFileSync(join(dir, "benchmark.xlsx")));
+  const steps = XLSX.utils.sheet_to_json<{mode:string}>(book.Sheets.Steps);
+  assert.equal(steps.filter(row => row.mode === "judge").length, 4);
+  assert.equal(steps.length, 6);
+  assert.equal(XLSX.utils.sheet_to_json(book.Sheets.Dispatches).length, turns());
+});
+
+test("T3 continuations, calendar Gantt and trial attrition survive export without legacy imputation", t => {
+  const { root, council, calls, run } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "down"), "gpt");
+  const failed = council("start", "trip", "--require-all", "--no-auto-resume");
+  assert.equal(failed.status, 1);
+  const raw = load(join(run(), "steps/telemetry-raw.json"));
+  assert.equal(raw.steps.length, 3);
+  assert.equal(raw.dispatches.length, 5);
+  assert.equal(raw.dispatches.length, calls().filter(c => ["start", "send"].includes(c.verb)).length);
+  assert.equal(raw.dispatches.filter((d: {reason: string}) => d.reason === "continuation").length, 2);
+  rmSync(join(root, "down"));
+  const started = council("start", "trip");
+  assert.equal(started.status, 0, started.stderr);
+  const parent = join(root, "cases/trip/runs");
+  const normal = join(parent, readdirSync(parent).sort().at(-1)!);
+  const result = load(join(normal, "result.json"));
+  const step = result.telemetry.steps[0];
+  const simulated = compileRunTelemetry(load(join(normal, "run.json")), { runStartedAtMs: 0, steps: [
+    { ...step, startedAtMs: 0, endedAtMs: 1000, effectiveInputChars: 1000 },
+    { ...step, startedAtMs: 10801000, endedAtMs: 10802000, effectiveInputChars: 1000 }],
+    threadLastItems: {}, threadAccumulatedChars: {} }, result);
+  const svg = page({ ...result, telemetry: simulated });
+  const x = Number(svg.match(/<rect x="([\d.]+)" y="46"/)?.[1]);
+  assert.ok(x >= 615 && x <= 620);
+  assert.equal(simulated.summary.wallClockSec, 2);
+  assert.equal(simulated.summary.calendarSpanSec, 10802);
+  delete result.telemetry;
+  writeFileSync(join(normal, "result.json"), JSON.stringify(result));
+  rmSync(join(normal, "telemetry.json"));
+  rmSync(join(normal, "steps/telemetry-raw.json"));
+  mkdirSync(join(parent, "broken"));
+  writeFileSync(join(parent, "broken/result.json"), "{");
+  const stats = aggregateWorkspaceStats(root);
+  assert.equal(stats.runsCount, 3);
+  assert.deepEqual(stats.trialCounts, { failed: 1, completed: 1, invalid: 1 });
+  const book = XLSX.read(readFileSync(join(stats.outDir, "all-metrics.xlsx")));
+  const rows = XLSX.utils.sheet_to_json<{status:string; provenance:string; est_input_tokens?:number}>(book.Sheets.AllRuns);
+  assert.match(rows.find(r => r.status === "completed")!.provenance, /legacy/);
+  assert.ok(rows.every(r => r.est_input_tokens === undefined));
+  assert.equal(XLSX.utils.sheet_to_json(book.Sheets.AllSteps).length, 0);
+  assert.equal(XLSX.utils.sheet_to_json(book.Sheets.Dispatches).length, 5);
+});
+
+test("partial workbook blocks an experiment before any AI dispatch", t => {
+  const { root, council, calls } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "cases/trip/sources");
+  mkdirSync(dir);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(Array.from({length: 2001}, () => ["x"])), "Data");
+  writeFileSync(join(dir, "input.xlsx"), XLSX.write(wb, { type: "buffer", bookType: "xlsx" }));
+  for (const operation of ["benchmark", "start"]) {
+    const result = council(operation, "trip", "--risk", "high");
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /first 2000/);
+  }
+  assert.ok(calls().every(c => c.verb === "list"));
+});
+
+test("an explicitly reserved judge replaces the default judging pool and supplies outside preferences", t => {
+  const { root, council, calls } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = load(join(root, "seats.json"));
+  const judge = { id: "external", name: "Outside", instance: "gateway", model: "grok-test", options: {} };
+  writeFileSync(join(root, "seats.json"), JSON.stringify({ ...config, benchmarkJudges: [judge] }));
+  const result = council("benchmark", "trip", "--methods", "solo", "--solo", "gpt,claude");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(calls().filter(c => c.verb === "start").map(c => c.model), [config.seats[0].model, config.seats[1].model, judge.model, judge.model]);
+  const parent = join(root, "cases/trip/benchmarks");
+  const benchmark = load(join(parent, readdirSync(parent)[0], "benchmark.json"));
+  assert.deepEqual(benchmark.outsideJudgeIds, ["external"]);
+  assert.equal(benchmark.outsideLeader, benchmark.preferenceLeader);
+  assert.equal(benchmark.contenders[0].scoreStdDev, null);
+  assert.equal(benchmark.judgeSummaries.length, 1);
+  assert.equal(benchmark.diagnostics.orderChanges.fraction, 1);
+  assert.equal(benchmark.diagnostics.hold, true);
+  assert.equal(benchmark.preferenceLeader, null);
+  assert.ok(benchmark.contenders.every((c: { rankOverall: number | null }) => c.rankOverall === null));
+});
+
+test("strict production separates families and adaptive remains a visible shadow", (t) => {
+  const { root, council, run } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const flags = ["trip", "--mode", "tribunal", "--preset", "accountants"];
+  assert.match(council("plan", ...flags).stderr, /separate arbiter/);
+  const p = council("plan", ...flags, "--reviewers", "2");
+  assert.equal(p.status, 0, p.stderr);
+  const plan = JSON.parse(p.stdout);
+  assert.equal(plan.decision.allocation.policy, "strict");
+  assert.equal(plan.decision.allocation.separateArbiter, true);
+  assert.equal(plan.seats.length, 2);
+  assert.equal(plan.decision.target, "premium");
+  assert.equal(existsSync(join(root, "calls.ndjson")), false);
+  const live = council("start", ...flags, "--reviewers", "2");
+  assert.equal(live.status, 0, live.stderr);
+  const job = load(join(run(), "run.json"));
+  assert.deepEqual(job.roles, plan.roles);
+  assert.equal(job.arbiter.model, plan.arbiter.model);
+  const next = JSON.parse(council("plan", ...flags, "--reviewers", "2").stdout);
+  assert.equal(next.decision.allocation.index, 2);
+  assert.notEqual(next.arbiter.id, job.arbiter.id);
+  const a = JSON.parse(council("plan", "trip", "--rotation", "adaptive").stdout);
+  assert.deepEqual(a.decision.allocation.shadow.proposals, []);
+  assert.match(a.decision.allocation.shadow.source, /Shadow only/);
+  assert.ok(a.decision.choices.every((c: { tier: string }) => c.tier === "standard"));
+});
+
+test("offline benchmark preview, held-out judge, exact-key seal and immutable human results", (t) => {
+  const { root, council, calls } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  separateArbiter(root);
+  const args = [
+    "benchmark",
+    "trip",
+    "--methods",
+    "solo,tribunal",
+    "--rotation",
+    "strict",
+    "--reviewers",
+    "2",
+    "--holdout",
+    "--preset",
+    "lawyers",
+  ];
+  const preview = council(...args, "--dry-run");
+  assert.equal(preview.status, 0, preview.stderr);
+  const p = JSON.parse(preview.stdout);
+  assert.deepEqual(p.outsideJudgeIds, ["grok"]);
+  assert.equal(p.allocation.index, 1);
+  assert.equal(p.plannedJudgeFilings, 2);
+  const parent = join(root, "cases/trip/benchmarks");
+  assert.ok(!existsSync(parent));
+  assert.ok(!existsSync(join(root, "calls.ndjson")));
+  const live = council(...args);
+  assert.equal(live.status, 0, live.stderr);
+  const stamp = readdirSync(parent)[0];
+  const dir = join(parent, stamp);
+  const result = load(join(dir, "benchmark.json"));
+  assert.equal(result.allocation.index, 1);
+  assert.deepEqual(result.outsideJudgeIds, ["grok"]);
+  assert.equal(result.diagnostics.reversed.length, 3);
+  for (const j of result.judgments) {
+    const alt = result.diagnostics.reversed.find((v: { contenderId: string }) => v.contenderId === j.contenderId);
+    assert.equal(j.blindLabel.charCodeAt(6) + alt.blindLabel.charCodeAt(6), 132);
+  }
+  const filings = calls().filter((c) => c.model === "grok-test" && c.verb === "start");
+  assert.equal(filings.length, 2);
+  assert.equal(new Set(filings.map((c) => c.message.match(/council-stage-[^/]+/)?.[0])).size, 2);
+  const before = calls().length;
+  const command = ["grade", "trip", "--run", stamp];
+  const response = council(...command);
+  assert.equal(response.status, 0, response.stderr);
+  const { template } = JSON.parse(response.stdout);
+  const review = load(template);
+  assert.doesNotMatch(JSON.stringify(review), /grok-test|claude-opus|gpt-6/);
+  const file = join(root, "expert.json");
+  Object.assign(review, {
+    source: "test-answer-key",
+    reviewer: "expert 1",
+    independent: true,
+    judgeCostMicroUsd: 1000000,
+  });
+  const apply = () => {
+    writeFileSync(file, JSON.stringify(review));
+    return council(...command, "--review", file);
+  };
+  assert.match(apply().stderr, /Boolean verdict/);
+  for (const [n, item] of review.items.entries()) {
+    Object.assign(item, {
+      correct: n !== 0,
+      evidence: "Compared totals.",
+      costMicroUsd: 1000000,
+      critical: { tp: 2, fn: 0, fp: 1, tn: 2 },
+    });
+    for (const k of Object.keys(item.roles)) item.roles[k] = true;
+    if (item.work.some((s: { role: string }) => s.role === "arbiter"))
+      Object.assign(item, { arbiterError: false, overturned: false });
+  }
+  const original = review.items[0].answer;
+  review.items[0].answer = "edited";
+  assert.match(apply().stderr, /Edited review/);
+  review.items[0].answer = original;
+  const grade = apply();
+  assert.equal(grade.status, 0, grade.stderr);
+  assert.equal(JSON.parse(grade.stdout).correct, 2);
+  assert.match(apply().stderr, /already recorded/);
+  const out = council("stats");
+  assert.equal(out.status, 0, out.stderr);
+  const metrics = JSON.parse(out.stdout);
+  assert.equal(metrics.benchmarksCount, 1);
+  const book = XLSX.read(readFileSync(join(metrics.outDir, "all-metrics.xlsx")));
+  const costs = XLSX.utils.sheet_to_json<{ total_usd_per_correct: number }>(book.Sheets.TrialCosts);
+  assert.equal(costs[0].total_usd_per_correct, 2);
+  assert.match(readFileSync(join(metrics.outDir, "role-performance.csv"), "utf8"), /arbiter,expert/);
+  assert.equal(calls().length, before);
+  const keyRun = council("benchmark", "trip", "--methods", "solo", "--judge-order", "single");
+  assert.equal(keyRun.status, 0, keyRun.stderr);
+  const latest = readdirSync(parent).sort().at(-1)!;
+  const keyArgs = ["grade", "trip", "--run", latest, "--key", file];
+  assert.match(council(...keyArgs).stderr, /expected string/);
+  const answerPath = join(parent, latest, "contenders/solo-gpt/answer.md");
+  const answer = readFileSync(answerPath, "utf8");
+  const key = {
+    source: "key",
+    reviewer: "expert",
+    independent: true,
+    expected: answer,
+    contentSha256: p.contentSha256,
+  };
+  writeFileSync(file, JSON.stringify(key));
+  writeFileSync(answerPath, "changed");
+  assert.match(council(...keyArgs).stderr, /Edited answer/);
+  writeFileSync(answerPath, answer);
+  const exact = council(...keyArgs);
+  assert.equal(exact.status, 0, exact.stderr);
+  assert.equal(JSON.parse(exact.stdout).correct, 3);
+  assert.ok(!readFileSync(join(parent, latest, "adjudication.json"), "utf8").includes(answer.trim()));
+});
+
+test("an interrupted reversed pass resumes only its missing judge with a frozen allocation", (t) => {
+  const { root, council, calls } = setUp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "reverse-down"), "");
+  const command = ["benchmark", "trip", "--methods", "solo", "--reviewers", "2", "--holdout", "--no-auto-resume"];
+  const stopped = council(...command);
+  assert.equal(stopped.status, 1);
+  assert.match(stopped.stderr, /reversed-/);
+  const parent = join(root, "cases/trip/benchmarks");
+  const dir = join(parent, readdirSync(parent)[0]);
+  const before = load(join(dir, "routing.json")).allocation;
+  assert.equal(before.index, 1);
+  assert.equal(calls().filter((c) => c.verb === "start").length, 4);
+  rmSync(join(root, "reverse-down"));
+  const resumed = council("benchmark", "trip", "--resume");
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(calls().filter((c) => c.verb === "start").length, 5);
+  const result = load(join(dir, "benchmark.json"));
+  assert.deepEqual(result.allocation, before);
+  assert.equal(result.judgeSummaries.length, 1);
+  assert.equal(calls().filter((c) => c.verb === "send").length, 2);
+  assert.equal(result.execution.t3Turns, calls().filter((c) => ["start", "send"].includes(c.verb)).length);
+  const preview = council(...command, "--dry-run");
+  assert.equal(JSON.parse(preview.stdout).allocation.index, 2);
 });

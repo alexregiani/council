@@ -1,3 +1,4 @@
+import { separateArbiter } from "./stand-in.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -17,7 +18,7 @@ import type { Run, Seat } from "../lib/types.ts";
 
 const project = dirname(import.meta.dirname);
 
-test("computeBenchmarkStats removes judge scale bias, computes cross-family scores, verifies critical flaw quotes, and identifies Pareto frontier", () => {
+test("preference, quote matches and raw outside-family means are separate", () => {
   const gpt: Seat = { id: "gpt", name: "GPT-6.3", instance: "codex", model: "gpt-6.3", options: {} };
   const claude: Seat = { id: "claude", name: "Claude Opus", instance: "claude", model: "claude-opus", options: {} };
   const gemini: Seat = { id: "gemini", name: "Gemini Neon", instance: "antigravity", model: "gemini-4-neon", options: {} };
@@ -187,21 +188,25 @@ test("computeBenchmarkStats removes judge scale bias, computes cross-family scor
   });
 
   assert.equal(bench.contenders[0].contenderId, "tribunal");
-  assert.equal(bench.contenders[0].rankOverall, 1);
-  assert.ok(bench.contenders[0].liftOverBestSolo > 15);
+  // Both solo entries have unresolved critical findings. Keep the votes but withhold all ranks.
+  assert.equal(bench.preferenceLeader, null);
+  assert.deepEqual(bench.contenders.map(c => c.eligibility), ["eligible", "review", "review"]);
+  assert.ok(bench.contenders.every(c => c.rankOverall === null));
+  assert.match(bench.contenders[0].missing.rankOverall, /review/);
+  assert.ok(bench.contenders[0].liftOverBestSolo! > 15);
   assert.equal(bench.contenders[0].meanCriticalFlaws, 0);
   assert.equal(bench.contenders[0].criticalFlawReductionPct, 100);
   assert.equal(bench.contenders[0].pairwiseWinRatePct, 100);
   assert.equal(bench.contenders[0].isParetoOptimal, true);
 
-  // Hallucinated flaw quote in GPT judge's Entry B critique was rejected by quote verifier (only 1 verified critical flaw, not 2!)
+  // Only one alleged flaw has a matching quote. Neither allegation is independently adjudicated.
   const gptOnClaude = bench.judgments.find((j) => j.judgeId === "gpt" && j.contenderId === "solo-claude")!;
   assert.equal(gptOnClaude.criticalFlawsTotal, 2);
-  assert.equal(gptOnClaude.criticalFlawsVerified, 1);
+  assert.equal(gptOnClaude.criticalQuotesMatched, 1);
 
   // Cross-family score excludes GPT's self-rating on solo-gpt
   const soloGptStats = bench.contenders.find((c) => c.contenderId === "solo-gpt")!;
-  assert.ok(soloGptStats.crossFamilyScore < soloGptStats.biasCorrectedScore);
+  assert.equal(soloGptStats.crossFamilyScore, (70 + 60) / 2);
 
   const html = renderBenchmarkHtml(bench);
   assert.match(html, /Pareto Frontier/);
@@ -295,7 +300,7 @@ test("telemetry interval union ignores 3h resume idle gaps, retries count both a
     summary: "ok",
   });
   // All 3 judges have identical mean (70), giving A scores [60, 80, 70] -> sample stddev (N-1=2) must be exact 10.00!
-  // And Claude judge gives A (Claude-authored Classic Council) 80, while GPT=60 & Gemini=70 -> crossFamilyScore MUST exclude Claude and equal 65.0!
+  // The prose author alone cannot identify all contributors to a multi-model panel.
   const stats = computeBenchmarkStats({
     benchmarkId: "b1",
     caseName: "c",
@@ -312,7 +317,7 @@ test("telemetry interval union ignores 3h resume idle gaps, retries count both a
   });
   const councilRow = stats.contenders.find((c) => c.contenderId === "classic-council")!;
   assert.equal(councilRow.scoreStdDev, 10);
-  assert.equal(councilRow.crossFamilyScore, 65);
+  assert.equal(councilRow.crossFamilyScore, null); // Multi-author contributors unknown. Never guess from the final writer.
 
   // 4. Open-source packaging checks: MIT LICENSE, seats.example.json, and non-symlink .claude/skills/council/SKILL.md
   assert.ok(existsSync(join(project, "LICENSE")));
@@ -326,7 +331,7 @@ test("telemetry interval union ignores 3h resume idle gaps, retries count both a
   );
 });
 
-test("CLI runs leak-proof isolated staging, exports per-run telemetry.xlsx, runs council benchmark, and aggregates council stats", () => {
+test("CLI stages separate inputs, exports per-run telemetry.xlsx, runs council benchmark, and aggregates council stats", () => {
   const root = mkdtempSync(join(tmpdir(), "council-bench-e2e-"));
   for (const part of ["bin", "lib", "seats.json", "package.json"]) {
     cpSync(join(project, part), join(root, part), { recursive: true });
@@ -342,6 +347,7 @@ test("CLI runs leak-proof isolated staging, exports per-run telemetry.xlsx, runs
 
   // 1. Standard start run produces telemetry.json + deliverables/telemetry.xlsx + SVG Gantt in result.html
   //    AND uses isolated /tmp/council-stage-* paths in briefs so seats never receive cases/<name>/runs/ paths!
+  separateArbiter(root);
   const startRes = runCli("start", "pricing", "--mode", "tribunal", "--preset", "proposal");
   assert.equal(startRes.status, 0, startRes.stderr);
 
@@ -363,7 +369,7 @@ test("CLI runs leak-proof isolated staging, exports per-run telemetry.xlsx, runs
   assert.match(readFileSync(join(runDir, "result.html"), "utf8"), /Hard Telemetry &amp; Execution Gantt/);
 
   const telWb = XLSX.read(readFileSync(join(runDir, "deliverables", "telemetry.xlsx")));
-  assert.deepEqual(telWb.SheetNames, ["Summary", "Phases", "Seats", "Steps"]);
+  assert.deepEqual(telWb.SheetNames, ["Summary", "Phases", "Seats", "Steps", "Dispatches"]);
 
   // 2. Head-to-head benchmark command runs Solo vs. Tribunal + blind judges -> CSVs + benchmark.xlsx + benchmark.html
   const benchRes = runCli(
@@ -401,7 +407,7 @@ test("CLI runs leak-proof isolated staging, exports per-run telemetry.xlsx, runs
     assert.ok(existsSync(join(benchDir, rel)), `missing ${rel}`);
   }
   const benchWb = XLSX.read(readFileSync(join(benchDir, "benchmark.xlsx")));
-  assert.deepEqual(benchWb.SheetNames, ["Contenders", "TidyJudgments", "Pairwise", "Phases", "Steps"]);
+  assert.deepEqual(benchWb.SheetNames, ["Contenders", "TidyJudgments", "Pairwise", "Phases", "Steps", "Dispatches", "Execution", "Diagnostics", "Reversed"]);
 
   // 3. Longitudinal `council stats` and `council doctor` work cleanly
   const doctorRes = runCli("doctor");

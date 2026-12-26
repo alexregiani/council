@@ -6,14 +6,16 @@
 // 4. rate      again, on the new versions; the best one wins
 // 5. fix       only if the winner still has serious problems (and not a 2-seat tie): its author gets a last go
 // 6. confirm   the others say whether that settled it, and can turn the fix down
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import * as briefs from "./briefs.ts";
 import * as papers from "./papers.ts";
 import { agreed, decide, doubters, total } from "./rating.ts";
-import { auditCouncilRigor } from "./rigor.ts";
+import { auditCouncilRigor, auditVerificationTraces, isQuantitativeTask, type TraceClaim } from "./rigor.ts";
 import { createSessionRunner, requireAll, type Tools } from "./runner.ts";
 import { each, list, object, oneOf, TEXT, YES } from "./schema.ts";
 import type { Schema } from "./t3.ts";
-import { shuffle } from "./text.ts";
+import { says, shuffle } from "./text.ts";
 import type { Answer, Ballot, Exchange, Improved, Problem, Reply, Result, Round, Run, Verdict } from "./types.ts";
 
 export type { Tools } from "./runner.ts";
@@ -93,13 +95,25 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
         if (name === "2-rate") ratePaperPaths[id] = file;
         return { brief: brief(run, file, seen[id].length > 1), schema: ballot(run, seen[id].map(({ letter }) => letter)) };
       },
-      flaw: ({ answers }) => {
+      flaw: ({ answers }, seat) => {
         const values = Object.values(answers);
         if (values.some(({ checked }) => checked.trim() === "")) {
           return "it scores answers without checking them.";
         }
         if (values.some((rating) => rating.scores[rightId] < 5 && rating.problems.length === 0)) {
           return "it gives less than 5 for being right without listing any problem.";
+        }
+        for (const { letter, author } of seen[seat.id] ?? []) {
+          const rating = answers[letter];
+          if (!rating || rating.scores[rightId] >= 5) continue;
+          if (!rating.problems.some((p) => p.serious)) {
+            return `it gives less than 5 for being right on Answer ${letter} without marking any problem as serious.`;
+          }
+          const peerText = show(author).answer;
+          const badQuote = rating.problems.find((p) => p.quote.trim() !== "" && !says(peerText, p.quote));
+          if (badQuote) {
+            return `it gives less than 5 for being right on Answer ${letter} using a quote that does not appear in Answer ${letter}.`;
+          }
         }
         return null;
       },
@@ -140,12 +154,46 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
     firstRound.given.every((g) => g.problems.length === 0) &&
     alone[firstDecision.order[0]].unsure.length === 0;
 
+  const taskPath = join(run.dir, "dossier", "case.md");
+  const quantitative = isQuantitativeTask(run.preset, existsSync(taskPath) ? readFileSync(taskPath, "utf8") : "");
+  const hasHarnessProbe = Boolean(run.stageDir && tools.telemetry);
+  const attachTraceAlerts = (
+    rigor: ReturnType<typeof auditCouncilRigor>,
+    claims: TraceClaim[],
+  ): ReturnType<typeof auditCouncilRigor> => {
+    const traceAlerts = auditVerificationTraces({
+      steps: tools.telemetry?.snapshot().steps ?? [],
+      claims,
+      quantitative,
+      hasHarnessProbe,
+    });
+    for (const a of traceAlerts) {
+      rigor.alerts.push(a);
+      if (rigor.perSeat[a.seat]) rigor.perSeat[a.seat].alerts++;
+    }
+    return rigor;
+  };
+
   if (canExitEarly) {
     const [winner] = firstDecision.order;
-    const rigor = auditCouncilRigor(
-      [...runner.allSeatsById.keys()],
-      { first: firstRound, final: firstRound },
-      [],
+    const rigor = attachTraceAlerts(
+      auditCouncilRigor([...runner.allSeatsById.keys()], { first: firstRound, final: firstRound }, []),
+      [
+        ...Object.entries(alone).map(([seat, a]) => ({
+          round: "1-answer",
+          step: `1-answer-${seat}`,
+          seat,
+          text: a.answer,
+          requireScriptIfQuantitative: true,
+        })),
+        ...firstRound.given.map((g) => ({
+          round: "2-rate",
+          step: `2-rate-${g.rater}`,
+          seat: g.rater,
+          text: g.checked,
+          requireScriptIfQuantitative: true,
+        })),
+      ],
     );
     return {
       title: run.title,
@@ -204,18 +252,31 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
     exchanges: exchanges[author],
     unchanged: !(author in better),
   }));
-  const { order, scores, close } = decide(finalRound, run.criteria);
+  const { order, scores, close, noWinner, conflictedVeto } = decide(finalRound, run.criteria);
   const [winner] = order;
 
   const isTwoSeatTie = order.length === 2 && close;
   let { answer, unsure } = latest[winner];
   let disputed: Result["disputed"] = [];
 
-  if (isTwoSeatTie) {
+  if (noWinner) {
+    answer = "No eligible answer. Every draft received a correctness objection. Human review required.";
+    unsure = [answer];
+  } else if (isTwoSeatTie) {
     // ISS-06: With 2 raters in a mutual self-pick tie, strictness bias cannot be separated from quality.
     // Skip winner-only 5-fix and present both tied final drafts neutrally.
     answer = `# Tied Answer 1\n\n${latest[order[0]].answer.trim()}\n\n---\n\n# Tied Answer 2\n\n${latest[order[1]].answer.trim()}`;
     unsure = [...new Set([...latest[order[0]].unsure, ...latest[order[1]].unsure])];
+  } else if (conflictedVeto) {
+    const displacedLead = conflictedVeto.displaced[0];
+    answer = `# Higher-Scored Draft (Held on Uncorroborated Lone Veto)\n\n${latest[displacedLead].answer.trim()}\n\n---\n\n# Surviving Unvetoed Draft\n\n${latest[winner].answer.trim()}`;
+    unsure = [
+      ...new Set([
+        ...latest[displacedLead].unsure,
+        ...latest[winner].unsure,
+        "Conflicted unilateral veto: the top-ranked seat reached first place only via its own uncorroborated correctness veto against a higher-scoring rival. Human review required.",
+      ]),
+    ];
   } else {
     const serious = against(winner, finalRound).filter((problem) => problem.serious);
     if (serious.length > 0) {
@@ -269,23 +330,51 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
     }
   }
 
+  const strictHold = run.routing?.allocation?.policy === "strict" && disputed.length > 0;
+  if (strictHold) unsure = [...unsure, "Unresolved objections require human review."];
   const before = firstDecision.scores;
   const confrontation = order
     .filter((author) => author in better)
     .map((author) => ({ author, exchanges: exchanges[author], changes: better[author].changes }));
-  const rigor = auditCouncilRigor(
-    [...runner.allSeatsById.keys()],
-    { first: firstRound, final: finalRound },
-    confrontation,
+  const rigor = attachTraceAlerts(
+    auditCouncilRigor(
+      [...runner.allSeatsById.keys()],
+      { first: firstRound, final: finalRound },
+      confrontation,
+      { rightId, conflictedVeto },
+    ),
+    [
+      ...Object.entries(alone).map(([seat, a]) => ({
+        round: "1-answer",
+        step: `1-answer-${seat}`,
+        seat,
+        text: a.answer,
+        requireScriptIfQuantitative: true,
+      })),
+      ...firstRound.given.map((g) => ({
+        round: "2-rate",
+        step: `2-rate-${g.rater}`,
+        seat: g.rater,
+        text: g.checked,
+        requireScriptIfQuantitative: true,
+      })),
+      ...finalRound.given.map((g) => ({
+        round: "4-rate",
+        step: `4-rate-${g.rater}`,
+        seat: g.rater,
+        text: g.checked,
+      })),
+    ],
   );
 
   return {
     title: run.title,
     answer,
     unsure,
-    winner,
+    winner: noWinner || isTwoSeatTie || strictHold || Boolean(conflictedVeto) ? null : winner,
     close,
     ...(isTwoSeatTie ? { tied: true } : {}),
+    ...(conflictedVeto ? { conflictedVeto } : {}),
     standings: order.map((seat) => ({
       seat,
       first: before[seat],
@@ -297,7 +386,7 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
     rounds: { first: firstRound, final: finalRound },
     confrontation,
     disputed,
-    others: order.slice(1).map((seat) => ({ seat, answer: latest[seat].answer })),
+    others: order.slice(noWinner ? 0 : 1).map((seat) => ({ seat, answer: latest[seat].answer })),
     names: Object.fromEntries([...runner.allSeatsById.entries()].map(([id, s]) => [id, s.name])),
     criteria: run.criteria,
     absent: runner.absent,

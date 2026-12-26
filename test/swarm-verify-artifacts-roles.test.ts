@@ -147,6 +147,7 @@ test("Sharded Swarm Pre-Scan (--shard) runs in ephemeral threads, raises issue c
             return [{ anchor: "Section 7.2", defect: "2x ARR super-cap omitted from redline.", fix: "Add 2x ARR super-cap sentence.", fatal: true }];
           }
         }
+        if (step.startsWith("7-recheck-") && key === "quote") return "2x ARR super-cap";
         if (step === "6-repair") {
           if (key === "action") return "fixed";
           if (key === "explanation") return "Added missing 2x ARR super-cap clause to Section 7.2.";
@@ -178,6 +179,8 @@ test("Sharded Swarm Pre-Scan (--shard) runs in ephemeral threads, raises issue c
   assert.ok(repairCall);
   assert.equal(repairCall.thread, undefined);
   assert.equal(result.verification?.status, "repaired");
+  assert.equal(result.verification?.finalReview?.approvals, 3);
+  assert.equal(calls.filter(c => c.step.startsWith("7-recheck-") && !c.thread).length, 3);
   assert.equal(result.verification?.resolutions?.length, 2);
   assert.match(result.answer, /Repaired Deliverable/);
   assert.match(tribunalPage(result), /POST-SYNTHESIS REPAIRED/);
@@ -313,6 +316,7 @@ test("CLI supports --assign, --arbiter, --shard, and exports deliverables/ end-t
       "claude=gaap",
       "--assign",
       "gemini=cfo",
+      "--rotation", "fixed",
       "--arbiter",
       "claude",
       "--shard",
@@ -329,7 +333,8 @@ test("CLI supports --assign, --arbiter, --shard, and exports deliverables/ end-t
   assert.equal(saved.roles.gemini.key, "cfo");
   assert.equal(saved.arbiter.id, "arbiter-claude");
   assert.equal(saved.swarm.shardCount, 2);
-  assert.equal(saved.verification.status, "verified");
+  assert.equal(saved.verification.status, "pending_review");
+  assert.match(saved.verification.reasons.join(" "), /arbiter family/);
   assert.ok(existsSync(join(runDir, "deliverables", "artifacts.json")));
   rmSync(root, { recursive: true, force: true });
 });

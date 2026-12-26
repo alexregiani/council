@@ -11,13 +11,15 @@ type Level = typeof levels[number];
 type Axis = "difficulty" | "risk" | "responsibility";
 type Profile = Pick<Seat, "model" | "options"> & { name?: string };
 export type ConfigSeat = Seat & { tiers?: Partial<Record<"economy" | "standard", Profile>> };
-export type Roster = { seats: ConfigSeat[]; arbiter?: ConfigSeat; fallbacks?: ConfigSeat[] };
+export type Roster = { seats: ConfigSeat[]; arbiter?: ConfigSeat; fallbacks?: ConfigSeat[]; benchmarkJudges?: Seat[] };
 export type RoutingOptions = Partial<Record<Axis | "routing", string>>;
 export type Decision = Record<Axis, Level> & {
+  allocation?: import("./rotation.ts").Allocation;
   policy: "auto" | "fixed" | "calibration";
   evidence?: Evidence;
   source?: "rules" | "protected" | "learned" | "fixed" | "calibration";
   target?: Tier;
+  requiresClassification?: boolean;
   reasons: string[];
   choices: { id: string; tier: Tier | "fixed"; model: string }[];
 };
@@ -46,7 +48,7 @@ export function validateRouting(options: RoutingOptions, roster: Roster) {
   }
 }
 
-const sensitive = /\b(contracts?|contractual|agreements?|statement[s]? of work|terms and conditions|redlin(es?|ing)|sow|dpa|eula|w-?2|1099|vat|irs|withholding|taxation|taxable|fiscal|iva|tributari[oa]s?|convenios?|acuerdos?|acordos?|legal|liability|indemnif\w*|indemnity|nda|msa|lawsuit|tax(es)?|payroll|accounting|financial|audit|payments?|invoices?|gaap|ifrs|forensic|balance sheet|bank transfer|wire transfer|compliance|liquidation|liabilities|refunds?|litigator|indemnizacion|personal data|datos personales|dados pessoais|medical|safety|security|authentication|authorization|credentials?|privacy|gdpr|production|irreversible|data loss|contratos?|impuestos?|impostos?|contabilidad|contabilidade|financier[oa]s?|financeir[oa]s?|seguridad|seguranca|produccion|producao|nomina|pagos?|pagamentos?)\b/i;
+const sensitive = /\b(contracts?|contractual|agreements?|statement[s]? of work|terms and conditions|redlin(es?|ing)|sow|dpa|eula|w-?2|1099|guarant(?:ee|y|or)s?|guaranties|collateral|pledge[ds]?|co-?sign\w*|personal surety|mortgage|lien|debt|borrow\w*|loan[s]?|aval(?:ista)?s?|fiador(?:es)?|garantia[s]?|hipoteca[s]?|prenda|penhor|caucao|divida[s]?|deuda[s]?|vat|irs|withholding|taxation|taxable|fiscal|iva|tributari[oa]s?|convenios?|acuerdos?|acordos?|legal|liability|indemnif\w*|indemnity|nda|msa|lawsuit|tax(es)?|payroll|accounting|financial|audit|payments?|invoices?|gaap|ifrs|forensic|balance sheet|bank transfer|wire transfer|compliance|liquidation|liabilities|refunds?|litigator|indemnizacion|personal data|datos personales|dados pessoais|medical|safety|security|authentication|authorization|credentials?|privacy|gdpr|production|irreversible|data loss|contratos?|impuestos?|impostos?|contabilidad|contabilidade|financier[oa]s?|financeir[oa]s?|seguridad|seguranca|produccion|producao|nomina|pagos?|pagamentos?)\b/i;
 const consequential = /\b(approve|sign off|sign-off|signing|sign|authorize|go[ -]live|deploy|release to|final decision|final approval|binding|submit to|firmar|aprobar|assinar|aprovar|autorizar)\b/i;
 const complex = /\b(distributed systems?|architecture|architectural|root cause|concurrency|migrations?|multi[ -]step|multi[ -]jurisdiction|reconcil\w*|trade[ -]?offs?|formal proof|arquitectura|arquitetura|migracion|migracao|conciliar)\b/i;
 const routine = /\b(brainstorm\w*|summari[sz]e|rewrite|rephrase|proofread|typos?|format(ting)?|translate|headlines?|taglines?|names?|ideas|resumir|traducir|traduzir|reescribir|titulos?|ideias)\b/i;
@@ -67,12 +69,17 @@ export function routeModels(roster: Roster, dossier: string, options: RoutingOpt
   const sourceCount = originals.size + plain.length;
   let chars = brief.length;
   let sensitiveSource = false;
+  const commitments = /\b(commit(?:ment|ting)?s?|undertak(?:e|ing)|obligat\w*|promis(?:e|ing)|on the hook|back (?:a|the|their) (?:deal|venture)|compromis[os]+|compromissos?|obligaciones?|obrigaco?es?)\b/i;
+  let ambiguous = commitments.test(brief);
   for (const path of files) {
     if (sensitive.test(normalize(path))) sensitiveSource = true;
     if (!path.startsWith("files/")) continue;
     const text = readFileSync(join(dossier, path), "utf8");
     chars += text.length;
-    if (!sensitiveSource && sensitive.test(normalize(text))) sensitiveSource = true;
+    const content = normalize(/\.(xlsx?|xlsm|ods)\.md$/i.test(path)
+      ? text.replace(/^\| \d+ \|/gm, "|") : text);
+    if (sensitive.test(content) || consequential.test(content)) sensitiveSource = true;
+    if (commitments.test(content)) ambiguous = true;
   }
   const reasons: string[] = [];
   const scores: Record<Axis, Level> = { difficulty: "low", risk: "low", responsibility: "low" };
@@ -83,7 +90,10 @@ export function routeModels(roster: Roster, dossier: string, options: RoutingOpt
   const preset = context.preset ?? "";
   if (["lawyers", "accountants", "cross-border", "rescue", "devops", "proposal", "self-improve"].includes(preset))
     floor("risk", "high", preset + " preset");
+  if (/^journal format:/m.test(brief)) floor("risk", "high", "financial journal");
   if (sensitive.test(brief) || sensitiveSource) floor("risk", "high", "sensitive task or source");
+  const requiresClassification = ambiguous && scores.risk !== "high" && options.risk === undefined;
+  if (requiresClassification) floor("risk", "high", "ambiguous commitment, supply a human risk assessment");
   if (consequential.test(brief)) floor("responsibility", "high", "approval or execution");
   if (/\b(client[ -]facing|publish|send to|public|customer[ -]facing|publicar|enviar)\b/.test(brief))
     floor("responsibility", "medium", "external audience");
@@ -102,7 +112,7 @@ export function routeModels(roster: Roster, dossier: string, options: RoutingOpt
   const policy = context.calibration ? "calibration" : options.routing === "fixed" ? "fixed" : "auto";
   const allowed = allowedTiers(scores);
   const protectedTask = allowed.length === 1;
-  const decision: Decision = { policy, ...scores, reasons, choices: [] };
+  const decision: Decision = { policy, requiresClassification, ...scores, reasons, choices: [] };
   const task = /\b(brainstorm\w*|names?|ideas|ideias|taglines?)\b/.test(brief) ? "ideation" :
     routine.test(brief) ? "editing" : "general";
   const segment = segmentFor(roster, scores, context.tribunal ? "tribunal" : "council", preset || "custom",
@@ -125,14 +135,7 @@ export function routeModels(roster: Roster, dossier: string, options: RoutingOpt
     const samples = readObservations(context.root).filter(o => o.contextId !== context.excludeContext);
     const evidence = evaluate(segment, samples);
     decision.evidence = evidence;
-    if (evidence.recommended && allowed.includes(evidence.recommended)) {
-      decision.source = "learned";
-      target = evidence.recommended;
-      reasons.push(`${evidence.cases} matched dossiers, ${target} selected`);
-      if (!evidence.stats.some(s => s.eligible)) reasons.push("no tier cleared all checks, human review recommended");
-    } else {
-      reasons.push(`${evidence.cases}/${MIN_CASES} distinct matched dossiers, using rules`);
-    }
+    reasons.push(`${evidence.cases}/${MIN_CASES} matched dossiers. Calibration is shadow-only. Rules determine the tier.`);
   }
   decision.target = target;
   const rank = TIERS.indexOf(target);

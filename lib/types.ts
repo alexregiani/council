@@ -65,9 +65,13 @@ export type RigorAlert = {
     | "UNVERIFIED_AGREEMENT"
     | "PREMATURE_CAPITULATION"
     | "UNADDRESSED_CHALLENGE"
-    | "WEAK_ANCHOR";
+    | "WEAK_ANCHOR"
+    | "UNVERIFIED_ARITHMETIC"
+    | "SABOTAGE_OR_SELF_BIAS_ALERT";
   message: string;
 };
+
+export type EvidenceKind = "deterministic_script" | "tool_trace" | "self_report";
 
 export type SeatRigorTelemetry = {
   challengesIssued: number;
@@ -80,7 +84,14 @@ export type SeatRigorTelemetry = {
 
 /** Deterministic check performed on exported deliverable artifacts (e.g., Dr=Cr journal balance, syntax, diff headers). */
 export type ArtifactCheck = {
-  kind: "journal_balance" | "code_syntax" | "patch_format" | "table_export" | "docx_export" | "telemetry_export";
+  kind:
+    | "journal_balance"
+    | "code_syntax"
+    | "patch_format"
+    | "table_export"
+    | "docx_export"
+    | "telemetry_export"
+    | "harness_wall";
   target: string;
   passed: boolean;
   detail: string;
@@ -91,9 +102,16 @@ export type ExportedArtifacts = {
   checks: ArtifactCheck[];
 };
 
-export type ModelFamily = "openai" | "anthropic" | "google" | "xai" | "other";
+export type ModelFamily = "openai" | "anthropic" | "google" | "xai" | "mistral" | "deepseek" | "meta" | "qwen" | "other";
 
-/** Micro-level hard telemetry for a single LLM turn (Gantt, latency, retry, char/token, and tool-item ready). */
+export type Dispatch = {
+  id: string; step: string; seatId: string; providerInstance: string; requestedModel: string;
+  operation: "start" | "send"; reason: "initial" | "continuation" | "validation";
+  invocation: number; startedAtMs: number; endedAtMs: number | null; outcome: string;
+  promptChars: number; promptBytes: number; providerRequests: null; billedTokens: null; cost: null;
+};
+
+/** One logical step can include several T3 dispatches. */
 export type StepTelemetry = {
   routing?: Pick<Decision, "policy" | "risk" | "difficulty" | "responsibility"> & {
     source?: Decision["source"];
@@ -103,7 +121,7 @@ export type StepTelemetry = {
   };
   runId: string;
   caseName: string;
-  mode: "council" | "tribunal" | "solo";
+  mode: "council" | "tribunal" | "solo" | "judge";
   preset: string;
   stepOrder: number;
   phaseIndex: number;
@@ -124,17 +142,20 @@ export type StepTelemetry = {
   status: "ok" | "retried_ok" | "failed";
   error?: string;
   promptChars: number;
-  promptBytes: number;
+  promptBytes: number | null;
   referencedFilesChars: number;
   outputChars: number;
-  outputBytes: number;
+  outputBytes: number | null;
   estInputTokens: number;
   estOutputTokens: number;
   estTotalTokens: number;
-  outputCharsPerSec: number;
+  outputCharsPerSec: number | null;
   threadId?: string;
   threadLink?: string;
   threadItemsDelta?: number;
+  verifyExecutions: number;
+  verifyFailures: number;
+  evidenceKind: EvidenceKind;
 };
 
 /** Phase/round aggregate telemetry (wall-clock vs. cumulative compute & parallelism speedup). */
@@ -147,7 +168,7 @@ export type PhaseTelemetry = {
   validationRetries: number;
   wallClockMs: number;
   cumulativeComputeMs: number;
-  parallelismFactor: number;
+  parallelismFactor: number | null;
   meanStepMs: number;
   minStepMs: number;
   maxStepMs: number;
@@ -174,14 +195,15 @@ export type SeatTelemetrySummary = {
   meanTurnMs: number;
   maxTurnMs: number;
   promptChars: number;
-  promptBytes: number;
+  promptBytes: number | null;
   referencedFilesChars: number;
   outputChars: number;
-  outputBytes: number;
+  outputBytes: number | null;
   estInputTokens: number;
   estOutputTokens: number;
   estTotalTokens: number;
-  threadItemsTotal: number;
+  threadItemsTotal: number | null;
+  verifyExecutions: number;
   challengesIssued: number;
   strengthensIssued: number;
   verificationsIssued: number;
@@ -212,11 +234,12 @@ export type RunTelemetry = {
   routing?: Decision;
   runId: string;
   caseName: string;
-  mode: "council" | "tribunal" | "solo";
+  mode: "council" | "tribunal" | "solo" | "judge";
   preset: string;
   startedAtIso: string;
   endedAtIso: string;
   tokenMethod: "utf8_char_div_4_heuristic";
+  dispatches: Dispatch[];
   summary: {
     /** Active merged wall-clock execution time (excludes idle gaps between crash and `resume`). */
     wallClockMs: number;
@@ -226,7 +249,11 @@ export type RunTelemetry = {
     calendarSpanSec: number;
     cumulativeComputeMs: number;
     cumulativeComputeSec: number;
-    parallelismSpeedup: number;
+    computeOverlap: number | null;
+    t3Turns: number | null;
+    providerRequests: null;
+    billedTokens: null;
+    cost: null;
     totalCalls: number;
     succeededCalls: number;
     failedCalls: number;
@@ -236,14 +263,14 @@ export type RunTelemetry = {
     dossierChars: number;
     estDossierTokens: number;
     totalPromptChars: number;
-    totalPromptBytes: number;
+    totalPromptBytes: number | null;
     totalReferencedFilesChars: number;
     totalOutputChars: number;
-    totalOutputBytes: number;
+    totalOutputBytes: number | null;
     estInputTokens: number;
     estOutputTokens: number;
     estTotalTokens: number;
-    totalThreadItems: number;
+    totalThreadItems: number | null;
     finalDeliverableChars: number;
     finalDeliverableWords: number;
   };
@@ -254,6 +281,8 @@ export type RunTelemetry = {
 
 /** Everything a council or tribunal needs, fixed when it starts and kept as run.json. */
 export type Run = {
+  experimentDigest?: string;
+  dossierIdentity?: { contentSha256: string; indexSha256: string };
   requireAll?: boolean;
   routing?: Decision;
   id: string;
@@ -337,9 +366,10 @@ export type Result = {
   title: string;
   answer: string;
   unsure: string[];
-  winner: string;
+  winner: string | null;
   close: boolean;
   tied?: boolean;
+  conflictedVeto?: { beneficiary: string; displaced: string[] };
   stoppedEarly?: boolean;
   /** Best first. Scores are out of 100, from the other seats only. */
   standings: { seat: string; first: number; final: number; pickedBy: string[]; wrongFor: string[] }[];
@@ -507,7 +537,10 @@ export type SynthesisRepairFiling = {
 };
 
 export type SynthesisVerification = {
-  status: "verified" | "repaired" | "skipped" | "incomplete";
+  status: "verified" | "repaired" | "skipped" | "incomplete" | "pending_review";
+  reasons?: string[];
+  checkedAnswerSha256?: string;
+  finalReview?: { reviewers: number; approvals: number; unresolved: string[] };
   reviewers: number;
   approvals: number;
   missingRulingsReported: string[];

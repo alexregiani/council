@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
+import { journalPolicy } from "./journal.ts";
 import { extract } from "./extract.ts";
 import { parseAssignments, parseRoleSpec } from "./presets.ts";
 import { compileFile, type CompiledFile } from "./text.ts";
@@ -133,9 +134,29 @@ export const readDossierCorpus = (folder: string): string =>
     .map((f) => f.normalized)
     .join("\n\n");
 
-export const buildDossier = async (caseDir: string, folder: string): Promise<{ contextId: string; warnings: string[] }> => {
+export const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+export function dossierIdentity(folder: string) {
+  const names = readdirSync(folder, { recursive: true, withFileTypes: true });
+  if (names.some(f => !f.isFile() && !f.isDirectory())) throw new Error("Unexpected link in dossier.");
+  const paths = names.filter(f => f.isFile()).map(f => relative(folder, join(f.parentPath, f.name))).sort();
+  const files = paths.filter(p => p !== "INDEX.md").map(p => [p, sha256(readFileSync(join(folder, p)))]);
+  return { contentSha256: sha256(JSON.stringify(files)), indexSha256: sha256(readFileSync(join(folder, "INDEX.md"))) };
+}
+
+export function assertCoverage(folder: string) {
+  const manifest = JSON.parse(readFileSync(join(dirname(folder), "coverage.json"), "utf8"));
+  const identity = dossierIdentity(folder);
+  if (manifest.contentSha256 !== identity.contentSha256 || manifest.indexSha256 !== identity.indexSha256)
+    throw new Error("Dossier or index changed. Start a new run.");
+  if (manifest.warnings.length) throw new Error("Input coverage incomplete. Resolve before dispatch. " + manifest.warnings.join(" | "));
+  return identity;
+}
+
+export const buildDossier = async (caseDir: string, folder: string) => {
   const brief = readFileSync(join(caseDir, "case.md"), "utf8");
   const { title, criteria } = readCase(brief);
+  journalPolicy(brief);
   const sources = join(caseDir, "sources");
   const skippedHidden = skippedHiddenIn(sources);
   // Read first: a file that can't be read should not leave half a dossier behind.
@@ -155,7 +176,9 @@ export const buildDossier = async (caseDir: string, folder: string): Promise<{ c
   };
   write("case.md", brief);
   const list = ["- case.md: the task"];
-  for (const { path, text, plain } of reads) {
+  for (const { path, text, plain, warnings } of reads) {
+    if (text === null) warnings.push(`${path}: image has no verified transcription.`);
+    if (text !== null && !text.trim()) warnings.push(`${path}: no readable text.`);
     if (plain) {
       copy(path, `files/${path}`);
       list.push(`- files/${path}`);
@@ -164,11 +187,15 @@ export const buildDossier = async (caseDir: string, folder: string): Promise<{ c
       if (text === null) list.push(`- originals/${path}: an image, open it directly`);
       else {
         write(`files/${path}.md`, text);
-        list.push(`- files/${path}.md: the full text of originals/${path}`);
+        list.push(`- files/${path}.md: extracted text of originals/${path}${warnings.length ? " (incomplete or unverified)" : ""}`);
       }
     }
   }
 
+  const warnings = [
+    ...skippedHidden.map(rel => `Skipped hidden path in sources/: ${rel} (rename without a leading dot to include it in the dossier).`),
+    ...reads.flatMap(r => r.warnings),
+  ];
   const contextId = fingerprint(folder);
   write(
     "INDEX.md",
@@ -178,7 +205,7 @@ Context ID: ${contextId}
 
 Read these in full:
 
-${list.join("\n")}
+${list.join("\n")}${warnings.length ? "\n\nCoverage warnings\n" + warnings.join("\n") : ""}
 
 An answer is scored on these:
 
@@ -186,8 +213,10 @@ ${criteria.map(({ name, meaning }) => `- ${name}${meaning === "" ? "" : `: ${mea
 `,
   );
 
-  const hiddenWarnings = skippedHidden.map(
-    (rel) => `Skipped hidden path in sources/: ${rel} (rename without a leading dot to include it in the dossier).`,
-  );
-  return { contextId, warnings: [...hiddenWarnings, ...reads.flatMap(({ warnings }) => warnings)] };
+  const coverage = { ...dossierIdentity(folder), warnings,
+    attachments: reads.map(({ path, text, plain, warnings, pages, sheets }) => ({
+      path, plain, textChars: text?.length ?? null, warnings, pages, sheets,
+    })) };
+  writeFileSync(join(dirname(folder), "coverage.json"), JSON.stringify(coverage, null, 2));
+  return { contextId, ...coverage };
 };

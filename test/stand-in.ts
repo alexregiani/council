@@ -1,5 +1,13 @@
 // What an AI hands in, made up from the schema it was given.
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+export function separateArbiter(root: string) {
+  const path = join(root, "seats.json");
+  const config = JSON.parse(readFileSync(path, "utf8"));
+  config.arbiter = { id: "grok", name: "Test arbiter", instance: "gateway", model: "grok-test", options: {} };
+  writeFileSync(path, JSON.stringify(config));
+}
 
 type Schema = {
   type: string;

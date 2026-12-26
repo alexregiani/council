@@ -83,3 +83,23 @@ test("xAI is a distinct family even through a gateway, with no invented default 
   assert.deepEqual(seats.map(inferModelFamily), ["openai", "anthropic", "google", "xai"]);
   assert.equal(seats[3].model, "x-ai/grok-test");
 });
+
+test("indirect commitments, negation and multilingual guarantees cannot silently route to economy", t => {
+  const { roster, dossier } = fixture(t);
+  for (const text of [
+    "Proofread the personal guarantee before I pledge my house as collateral.",
+    "I have not signed the personal guarantee. Proofread it.",
+    "Revisar la garantía personal de mi casa", "Traduzir as garantias do fiador", "Summarize Form 1099",
+  ]) {
+    writeFileSync(join(dossier, "case.md"), text);
+    const decision = routeModels(roster, dossier, { risk: "low" }).decision;
+    assert.equal(decision.risk, "high", text);
+    assert.equal(decision.target, "premium");
+  }
+  writeFileSync(join(dossier, "case.md"), "Rewrite our commitments");
+  assert.equal(routeModels(roster, dossier).decision.requiresClassification, true);
+  assert.equal(routeModels(roster, dossier, { risk: "medium" }).decision.target, "standard");
+  mkdirSync(join(dossier, "files"));
+  writeFileSync(join(dossier, "files/attachment.txt"), "We pledge our residence.");
+  assert.equal(routeModels(roster, dossier, { risk: "low" }).decision.risk, "high");
+});

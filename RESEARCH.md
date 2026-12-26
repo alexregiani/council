@@ -4,7 +4,7 @@ What the research says about AIs that rate and challenge each other, and what th
 
 ## Use AIs from different companies
 
-- Three different models, with judges choosing the best answer, beat a single model 81% of the time over 42 tasks. Three copies of one model did so 51% of the time, no better than a coin. [When Agents Disagree](https://arxiv.org/abs/2603.20324), full text
+- In a 42-task experiment, one diverse model team with judge selection had an adjusted preference rate of 81.0% against the study baseline. A separate two-judge panel scored the same treatment at 61.1%. Judge choice affected the magnitude. Neither figure estimates Council's accuracy or financial risk. [When Agents Disagree, Table 2](https://arxiv.org/html/2603.20324v1)
 - Debate between copies of a model often fails to beat that model on its own. Mixing models is what helped every debate method tested. [Stop Overvaluing Multi-Agent Debate](https://arxiv.org/abs/2502.08788)
 
 **Here:** one AI each from OpenAI, Anthropic and Google.
@@ -17,12 +17,12 @@ What the research says about AIs that rate and challenge each other, and what th
 
 **Here:** the same locked files for all, a first answer nobody else sees, and one confrontation. Each criticism has to be accepted or turned down with a reason. The author gets the arguments and not the scores, so it cannot simply follow the majority. In a test with small models, a mistake by one of them spread to all three this way. So an author has to check whatever it takes over, and in the second rating the others look for right things that got lost and wrong ones that came in. In the repeat, the same mistake was caught and taken out.
 
-## Hide who wrote what, everywhere
+## Reduce identity cues
 
 - AIs defer to others or stick to their own answer depending on whose it is. Taking the names away reduces that. [When Identity Skews Debate](https://arxiv.org/abs/2510.07517)
 - Hiding names in one place and not in another is not enough, and can look as if there were no bias. [Peer Identity Bias](https://arxiv.org/abs/2604.22971)
 
-**Here:** no names in anything the AIs read. A test checks it.
+Council replaces author names with aliases in review materials. Writing style and content can still provide clues. Staging does not restrict the entire host filesystem.
 
 ## An AI's opinion of its own answer does not count
 
@@ -38,7 +38,7 @@ What the research says about AIs that rate and challenge each other, and what th
 
 **Here:** formatting is levelled before anyone rates. Each AI says what it checked, lists the problems, scores each point, compares the answers, and then picks. The scores decide, and the picks where scores are within five points. When the two disagree, the result says it was close.
 
-## A wrong answer cannot win by being well written
+## Keep correctness objections separate from writing quality
 
 - [LLM Council Core](https://pypi.org/project/llm-council-core/), an open-source council, caps the total score of an answer that is not accurate.
 - Exams correct for strict and lenient examiners with a rating model. [Correcting Human Labels for Rater Effects](https://arxiv.org/abs/2602.22585) applies one to human ratings of AI output.
@@ -54,7 +54,7 @@ What the research says about AIs that rate and challenge each other, and what th
 
 ## Agreement is not proof
 
-- Nine AI judges from seven families were worth about two independent votes, because they make the same mistakes. [Nine Judges, Two Effective Votes](https://arxiv.org/abs/2605.29800)
+- In one evaluation, correlated errors reduced the effective vote count of nine AI judges from seven families to roughly two. This estimate depends on the tasks and judges. [Nine Judges, Two Effective Votes](https://arxiv.org/abs/2605.29800)
 
 **Here:** the result says whether they agreed before they saw each other, which is worth more than agreeing afterwards. It never presents the score as proof.
 

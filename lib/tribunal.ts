@@ -6,19 +6,25 @@
 // 3. rebut      selective Phase 3 for contested own issues and Round-2 second-order conflicts
 // 4. arbiter    decoupled judge applies Proof-Over-Plurality, validates escalation partition, synthesizes deliverable
 // 5. verify     post-synthesis panelist audit (`5-verify`) + targeted Arbiter repair (`6-repair`) if regressions found
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as briefs from "./briefs.ts";
 import { compileDossierFiles } from "./intake.ts";
 import { resolveRoles } from "./presets.ts";
 import {
+  auditTribunalSabotage,
+  auditVerificationTraces,
   computeTribunalConsensus,
   crossExamFlaw,
   emptyTelemetry,
+  isQuantitativeTask,
   lintCrossExam,
   lintDiscovery,
   lintRebuttal,
   rebuttalFlaw,
   repairSynthesisFlaw,
+  type TraceClaim,
   verifySynthesisFlaw,
 } from "./rigor.ts";
 import { createSessionRunner, requireAll, type Tools } from "./runner.ts";
@@ -463,6 +469,19 @@ export const arbiterFlaw = (
   return null;
 };
 
+/** Apply the export checks to the exact reviewed answer before any success is published. */
+export function reconcileVerification(result: TribunalResult): void {
+  const v = result.verification;
+  if (!v) return;
+  const reasons = v.reasons ??= [];
+  const checks = result.artifacts?.checks;
+  if (v.checkedAnswerSha256 !== createHash("sha256").update(result.answer).digest("hex"))
+    reasons.push("Answer changed after verification.");
+  if (!checks?.length || checks.some(c => !c.passed)) reasons.push("Missing or failed deterministic checks.");
+  if (result.humanEscalations.length && !reasons.includes("Human decisions outstanding.")) reasons.push("Human decisions outstanding.");
+  if (reasons.length) v.status = "pending_review";
+}
+
 export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResult> => {
   const initialRoleSeed = tools.state?.roleSeed ?? run.roleSeed;
   const baseRoles =
@@ -481,6 +500,10 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
   const perSeat: Record<string, SeatRigorTelemetry> = Object.fromEntries(
     [...runner.allSeatsById.keys()].map((id) => [id, emptyTelemetry()]),
   );
+  const taskPath = join(run.dir, "dossier", "case.md");
+  const quantitative = isQuantitativeTask(run.preset, existsSync(taskPath) ? readFileSync(taskPath, "utf8") : "");
+  const hasHarnessProbe = Boolean(run.stageDir && tools.telemetry);
+  const preArbiterTraceClaims: TraceClaim[] = [];
 
   // Phase 0 (Optional): Sharded Swarm Pre-Scan (`--shard`) on multi-section/large dossiers
   let swarmSummary: SwarmPreScanSummary | undefined;
@@ -529,6 +552,13 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
   for (const seatId of circle) {
     const filing = discovered[seatId];
     alerts.push(...lintDiscovery(seatId, filing));
+    preArbiterTraceClaims.push({
+      round: "1-discover",
+      step: `1-discover-${seatId}`,
+      seat: seatId,
+      text: filing.verificationPerformed,
+      requireScriptIfQuantitative: true,
+    });
     for (const raw of filing.issues) {
       const issueId = `ISS-${String(issueNum++).padStart(2, "0")}`;
       const match = findQuote(dossierFiles, raw.quote);
@@ -727,6 +757,16 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
     }
   }
 
+  alerts.push(...auditTribunalSabotage(circle, issues));
+  alerts.push(
+    ...auditVerificationTraces({
+      steps: tools.telemetry?.snapshot().steps ?? [],
+      claims: preArbiterTraceClaims,
+      quantitative,
+      hasHarnessProbe,
+    }),
+  );
+
   for (const alert of alerts) {
     if (perSeat[alert.seat]) perSeat[alert.seat].alerts++;
   }
@@ -762,7 +802,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
   }
 
   // Phase 5: Post-Synthesis Verification (`5-verify`) & Targeted Repair (`6-repair`)
-  let finalDeliverable = verdict.deliverableMarkdown;
+  let finalDeliverable = verdict.deliverableMarkdown.trim();
   const adoptedIds = new Set(
     issues
       .filter((i) => ["adopted", "adopted_as_modified"].includes(i.adjudication?.ruling ?? ""))
@@ -777,7 +817,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
     fatalRegressionsReported: [],
   };
 
-  if (run.noVerify !== true && adoptedIds.size > 0 && runner.activeSeats().length > 0) {
+  if (run.noVerify !== true && runner.activeSeats().length > 0) {
     const draftPaper = tools.paper("5-draft", formatVerificationDraftPaper(issues, finalDeliverable));
     const verifySeats = runner.activeSeats();
 
@@ -804,6 +844,22 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
     const validVerifications = verifyEntries.filter((x): x is NonNullable<typeof x> => x !== null);
     if (failures.length && (requireAll(run) || validVerifications.length < 2)) {
       throw new Error("Final verification incomplete. " + failures.join(" | "));
+    }
+    const verifyTraceAlerts = auditVerificationTraces({
+      steps: tools.telemetry?.snapshot().steps ?? [],
+      claims: validVerifications.map((v) => ({
+        round: "5-verify",
+        step: `5-verify-${v.seatId}`,
+        seat: v.seatId,
+        text: v.filing.checkedSummary,
+        requireScriptIfQuantitative: true,
+      })),
+      quantitative,
+      hasHarnessProbe,
+    });
+    for (const a of verifyTraceAlerts) {
+      alerts.push(a);
+      if (perSeat[a.seat]) perSeat[a.seat].alerts++;
     }
     const missingSet = new Set<string>();
     const fatalRegs: (SynthesisVerifyFiling["regressions"][number] & { fromAlias: string })[] = [];
@@ -862,9 +918,10 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
           (val) => repairSynthesisFlaw(val, defectIds),
           null,
         );
-        finalDeliverable = repaired.deliverableMarkdown;
+        const before = finalDeliverable;
+        finalDeliverable = repaired.deliverableMarkdown.trim();
         verification = {
-          status: "repaired",
+          status: "pending_review",
           reviewers: validVerifications.length,
           approvals,
           missingRulingsReported,
@@ -876,6 +933,43 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
             explanation: repaired.resolutions[d.id].explanation,
           })),
         };
+        const reasons: string[] = [];
+        if (before.replace(/\s+/g, "") === finalDeliverable.replace(/\s+/g, ""))
+          reasons.push("No substantive change to the rejected draft.");
+        if (defectIds.some(id => repaired.resolutions[id].action !== "fixed"))
+          reasons.push("The arbiter disputed a required correction.");
+        if (!reasons.length) {
+          // One bounded recheck, in fresh reviewer threads. Require explicit evidence for every fix.
+          const revised = tools.paper("7-final", formatVerificationDraftPaper(issues, finalDeliverable) +
+            "\n# Defects to check independently\n" + defectItems.map(d => d.detail).join("\n\n"));
+          const schema = object({
+            ...verifySynthesisSchema(adoptedIds.size).properties as Record<string, Schema>,
+            fixes: each(defectIds, object({ verdict: oneOf("resolved", "unresolved"), quote: TEXT, rationale: TEXT })),
+          });
+          type Recheck = SynthesisVerifyFiling & { fixes: Record<string, { verdict: string; quote: string; rationale: string }> };
+          const checks = await Promise.allSettled(verifySeats.map(seat => runner.get<Recheck>(
+            `7-recheck-${seat.id}`, seat,
+            briefs.tribunalVerifySynthesis(run, aliases[seat.id], revised) +
+            "\nRecheck the exact final draft. For every D-number, supply fixes.verdict, an exact quote from the new draft proving resolution and a rationale. If unproven, report unresolved. Check for new regressions.",
+            schema, v => verifySynthesisFlaw(v, adoptedIds), null)));
+          const failures = checks.flatMap((v, i) => v.status === "rejected" ? [verifySeats[i].id + " — " + String(v.reason)] : []);
+          if (failures.length && requireAll(run)) throw new Error("Final recheck incomplete. " + failures.join(" | "));
+          let approvals = 0;
+          for (const v of checks) {
+            if (v.status === "rejected") continue;
+            const unresolved = defectIds.filter(id => {
+              const fix = v.value.fixes?.[id];
+              return fix?.verdict !== "resolved" || !fix.quote.trim() || !fix.rationale.trim() || !finalDeliverable.includes(fix.quote.trim());
+            });
+            if (v.value.verdict === "approved" && !unresolved.length) approvals++;
+            else reasons.push("Final review failed. " + [...unresolved, v.value.checkedSummary].join(" "));
+          }
+          if (failures.length || approvals !== verifySeats.length || approvals < 2)
+            reasons.push("Final approval missing from at least one reviewer.");
+          verification.finalReview = { reviewers: checks.length - failures.length, approvals, unresolved: [...reasons] };
+          if (!reasons.length) verification.status = "repaired";
+        }
+        verification.reasons = reasons;
       } catch (err) {
         if (requireAll(run)) throw err;
         runner.absent.push({ seat: effectiveArbiter.id, reason: (err as Error).message });
@@ -889,6 +983,17 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
       }
     }
   }
+
+  verification.checkedAnswerSha256 = createHash("sha256").update(finalDeliverable).digest("hex");
+  const reasons = verification.reasons ??= [];
+  if (verification.reviewers !== run.seats.length || verification.reviewers < 2)
+    reasons.push("Missing final review coverage.");
+  if (run.routing?.allocation?.policy === "strict" && dissents.length)
+    reasons.push("Unresolved specialist dissent requires human review.");
+  if (run.routing?.allocation?.separateArbiter === false && (run.routing.risk === "high" || run.routing.responsibility === "high"))
+    reasons.push("High-stakes draft with overlapping or unknown arbiter family requires human review.");
+  if (verdict.humanEscalations.length) reasons.push("Human decisions outstanding.");
+  if (reasons.length) verification.status = "pending_review";
 
   const aliasToSeat = Object.fromEntries(Object.entries(aliases).map(([s, a]) => [a, s]));
   const rubricScores =

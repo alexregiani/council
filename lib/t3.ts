@@ -7,6 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { limitKind, resetTime } from "./availability.ts";
 import { nobody, resume } from "./briefs.ts";
+import { resolveSandboxDir } from "./harness.ts";
 import type { Seat } from "./types.ts";
 
 export type Schema = Record<string, unknown>;
@@ -104,6 +105,20 @@ export const inspectThreadMeta = async (
   }
 };
 
+const ensuredSandboxProjects = new Set<string>();
+
+/** Register the isolated outside-repo sandbox project in T3 once per process before starting child threads. */
+const ensureSandboxProject = async (sandboxDir: string): Promise<void> => {
+  if (ensuredSandboxProjects.has(sandboxDir)) return;
+  try {
+    await data(["thread", "list", "--project", sandboxDir], "", 15_000);
+  } catch {
+    await t3(["project", "add", "--title", "Council Sandbox", sandboxDir], "", 15_000);
+    await data(["thread", "list", "--project", sandboxDir], "", 15_000);
+  }
+  ensuredSandboxProjects.add(sandboxDir);
+};
+
 /** Asks in the AI's thread, or in a new one, and waits for a result that fits `schema`. */
 export const ask = async <A>(
   root: string,
@@ -112,17 +127,33 @@ export const ask = async <A>(
   brief: string,
   schema: Schema,
   thread?: string,
+  begin?: (operation: "start" | "send", continuation: boolean, message: string) => (outcome: string) => void,
 ): Promise<Submission<A>> => {
+  const sandboxDir = resolveSandboxDir(root);
   const file = join(tmpdir(), `council-${randomUUID()}.json`);
   writeFileSync(file, JSON.stringify(schema));
   const waiting = ["--output-schema", file, "--wait"];
-  const send = (to: string, message: string) => data<Turn>(["thread", "send", to, "-", ...waiting], message);
+  const dispatch = async (args: string[], message: string, continuation = false) => {
+    const end = begin?.(args[1] === "start" ? "start" : "send", continuation, message);
+    let outcome = "transport_error";
+    try {
+      const turn = await data<Turn>(args, message);
+      outcome = turn.status === "completed" && turn.output === undefined ? "missing_output" : turn.status;
+      return turn;
+    } finally {
+      end?.(outcome);
+    }
+  };
+  const send = (to: string, message: string, continuation = false) =>
+    dispatch(["thread", "send", to, "-", ...waiting], message, continuation);
   const options = Object.entries(seat.options).flatMap(([id, value]) => ["--option", `${id}=${value}`]);
-  const start = () =>
-    data<Turn>(
-      ["thread", "start", root, "-", "--title", title, "--provider", seat.instance, "--model", seat.model, ...options, ...waiting],
+  const start = async () => {
+    await ensureSandboxProject(sandboxDir);
+    return dispatch(
+      ["thread", "start", sandboxDir, "-", "--title", title, "--provider", seat.instance, "--model", seat.model, ...options, ...waiting],
       brief,
     );
+  };
   try {
     let turn = thread === undefined ? await start() : await send(thread, brief);
     for (let more = 0; turn.status !== "completed" || turn.output === undefined; more++) {
@@ -131,7 +162,7 @@ export const ask = async <A>(
       const failure = await providerFailure(turn);
       if (failure) throw new Error(failure);
       if (more === 2) throw new Error(turn.error ?? "it ended its turn twice without a result.");
-      turn = await send(turn.threadId, turn.status === "waiting" ? nobody : resume);
+      turn = await send(turn.threadId, turn.status === "waiting" ? nobody : resume, true);
     }
     const threadMeta = await inspectThreadMeta(turn.threadId);
     return { thread: turn.threadId, value: turn.output as A, ...(threadMeta ? { threadMeta } : {}) };

@@ -280,12 +280,12 @@ test("one reply pasted under every criticism is sent back", async () => {
   assert.match(steps(asked, "3-improve-gpt-again")[0].brief, /the same reply/);
 });
 
-test("the user is told when the others would not rely on the best answer", async () => {
+test("no eligible answer when all candidates fail correctness", async () => {
   const { result } = await convene(await open(), (_, key) =>
     key === "right" ? 3 : key === "problems" ? [{ quote: "", problem: "Unverified claim.", serious: true }] : undefined,
   );
-  assert.equal(result.winner, "claude");
-  assert.match(page(result), /(GPT-6\.3 Astra and Gemini Neon|Gemini Neon and GPT-6\.3 Astra) would not rely on this answer/);
+  assert.equal(result.winner, null);
+  assert.match(page(result), /No eligible answer/);
   assert.match(text(result), /found wrong by/);
 });
 

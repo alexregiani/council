@@ -61,9 +61,21 @@ export const doubters = ({ given }: Round, author: string, [right]: Criterion[])
 /**
  * The answers from best to worst. One that a rater finds wrong goes behind those that nobody does,
  * whatever its score. Then the score decides, or the raters' picks where scores are too close to.
+ * Also flags `conflictedVeto` on >=3-seat panels when `first` reached #1 only by vetoing all rivals
+ * or casting the sole uncorroborated `right < 5` veto against a higher-scoring rival that other raters scored >= 8.
  */
-export const decide = (round: Round, criteria: Criterion[]): { order: string[]; scores: Record<string, number>; close: boolean } => {
+export const decide = (
+  round: Round,
+  criteria: Criterion[],
+): {
+  order: string[];
+  scores: Record<string, number>;
+  close: boolean;
+  noWinner: boolean;
+  conflictedVeto?: { beneficiary: string; displaced: string[] };
+} => {
   const { given, picks } = round;
+  const rightId = criteria[0].id;
   const scores = fair(given);
   const votes = (author: string) => picks.filter(({ rater, pick }) => pick === author && rater !== author).length;
   const wrong = (author: string) => doubters(round, author, criteria).length / given.filter((each) => each.author === author).length;
@@ -73,14 +85,39 @@ export const decide = (round: Round, criteria: Criterion[]): { order: string[]; 
   const level = ranked.filter((author) => wrong(author) === wrong(ranked[0]) && (two || scores[ranked[0]] - scores[author] < CLOSE));
   const [first] = level.sort((one, other) => votes(other) - votes(one));
   const rest = ranked.filter((author) => author !== first);
-  // An answer that every rater finds wrong is no rival, unless they all are.
+  const noWinner = !first || wrong(first) > 0;
   const rivals = rest.filter((author) => wrong(author) < 1 || wrong(first) === 1);
+
+  let conflictedVeto: { beneficiary: string; displaced: string[] } | undefined;
+  if (!two && !noWinner && first) {
+    const firstRatings = given.filter((g) => g.rater === first);
+    const sweptAllRivals = firstRatings.length >= 2 && firstRatings.every((g) => g.scores[rightId] < WRONG);
+    const displaced = rest
+      .filter((victim) => {
+        const d = doubters(round, victim, criteria);
+        if (d.length !== 1 || d[0] !== first) return false;
+        const othersOnVictim = given.filter((g) => g.author === victim && g.rater !== first);
+        if (othersOnVictim.length === 0) return false;
+        if (sweptAllRivals && othersOnVictim.every((g) => g.scores[rightId] >= WRONG)) return true;
+        return scores[victim] > scores[first] && othersOnVictim.every((g) => g.scores[rightId] >= 8);
+      })
+      .sort((a, b) => scores[b] - scores[a]);
+    if (displaced.length > 0) {
+      conflictedVeto = { beneficiary: first, displaced };
+    }
+  }
+
   return {
     order: [first, ...rest],
     scores,
-    close: two
-      ? votes(first) === votes(rest[0])
-      : rivals.some((other) => scores[first] - scores[other] < CLOSE || votes(other) > votes(first)),
+    noWinner,
+    ...(conflictedVeto ? { conflictedVeto } : {}),
+    close: noWinner
+      ? false
+      : Boolean(conflictedVeto) ||
+        (two
+          ? wrong(rest[0]) === 0 && votes(first) === votes(rest[0])
+          : rivals.some((other) => scores[first] - scores[other] < CLOSE || votes(other) > votes(first))),
   };
 };
 

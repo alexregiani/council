@@ -6,14 +6,23 @@
 //  - `scheduledSeats` vs `activeSeats` separation for selective rounds
 //  - Isolated Phase 4 Arbiter execution with validation retry and failover
 import { randomUUID } from "node:crypto";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import * as briefs from "./briefs.ts";
-import { fingerprint } from "./intake.ts";
+import {
+  assertHarnessWalls,
+  cleanupStageHarness,
+  initStageHarness,
+  materializeVerificationProbe,
+  probePathFor,
+  withVerificationProbeBrief,
+  writeReadOnlyStagedPaper,
+} from "./harness.ts";
+import { sha256 } from "./intake.ts";
 import { ask as askT3, type Schema, type Submission } from "./t3.ts";
-import { TelemetryRecorder } from "./telemetry.ts";
+import { inferModelFamily, TelemetryRecorder } from "./telemetry.ts";
 import type { RoleSpec, Run, RunnerState, Seat, SeatReplacement } from "./types.ts";
 
 export type Tools = {
@@ -51,6 +60,7 @@ export const validateRoster = (config: {
   seats: Seat[];
   arbiter?: Seat;
   fallbacks?: Seat[];
+  benchmarkJudges?: Seat[];
 }): { warnings: string[] } => {
   const { seats, arbiter, fallbacks = [] } = config;
   if (!Array.isArray(seats) || seats.length < 2 || seats.length > 5) {
@@ -61,6 +71,7 @@ export const validateRoster = (config: {
   const checkSeat = (seat: Seat, label: string) => {
     const id = typeof seat?.id === "string" ? seat.id.trim() : "";
     if (id === "") throw new Error(`Every ${label} must have a non-empty id.`);
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(seat.id)) throw new Error("Unsafe seat ID.");
     if (seen.has(id)) throw new Error(`Duplicate seat id "${id}" across seats, fallbacks, and arbiter.`);
     seen.add(id);
   };
@@ -68,6 +79,17 @@ export const validateRoster = (config: {
   for (const s of seats) checkSeat(s, "seat");
   for (const f of fallbacks) checkSeat(f, "fallback");
   if (arbiter) checkSeat(arbiter, "arbiter");
+  if (config.benchmarkJudges !== undefined) {
+    if (!Array.isArray(config.benchmarkJudges) || !config.benchmarkJudges.length)
+      throw new Error("benchmarkJudges must contain at least one fixed judge.");
+    for (const judge of config.benchmarkJudges) {
+      checkSeat(judge, "benchmark judge");
+      if (![judge.name, judge.model, judge.instance].every(v => typeof v === "string" && v.trim()) ||
+          !judge.options || typeof judge.options !== "object" || Array.isArray(judge.options) ||
+          Object.values(judge.options).some(v => typeof v !== "string") || "tiers" in judge)
+        throw new Error("Each benchmark judge needs a fixed name, instance, model and options.");
+    }
+  }
 
   const warnings: string[] = [];
   if (arbiter) {
@@ -115,36 +137,19 @@ export const saveStateAtomic = (dir: string, state: RunnerState): void => {
 };
 
 /**
- * Stage a clean isolated temp directory containing ONLY the locked `dossier/` and `papers/`,
- * preventing any seat from stumbling across `steps/*.json` or earlier benchmark runs in `cases/<case>/runs/`.
+ * Stage a clean isolated temp directory containing ONLY the OS-locked read-only `dossier/`,
+ * read-only `papers/`, and isolated `scratch/`, preventing any seat from modifying shared inputs
+ * or reading `steps/*.json` or earlier benchmark runs in `cases/<case>/runs/`.
  */
 export const prepareIsolatedStage = (runDir: string): string => {
   const stageDir = mkdtempSync(join(tmpdir(), "council-stage-"));
-  mkdirSync(join(stageDir, "papers"), { recursive: true });
   cpSync(join(runDir, "dossier"), join(stageDir, "dossier"), { recursive: true });
+  initStageHarness(stageDir);
   return stageDir;
 };
 
 export const cleanupIsolatedStage = (stageDir?: string): void => {
-  if (!stageDir || !existsSync(stageDir)) return;
-  const makeWritable = (p: string) => {
-    try {
-      chmodSync(p, 0o700);
-      for (const e of readdirSync(p, { withFileTypes: true })) {
-        const child = join(p, e.name);
-        if (e.isDirectory()) makeWritable(child);
-        else chmodSync(child, 0o600);
-      }
-    } catch {
-      // best effort
-    }
-  };
-  makeWritable(stageDir);
-  try {
-    rmSync(stageDir, { recursive: true, force: true });
-  } catch {
-    // best effort
-  }
+  cleanupStageHarness(stageDir);
 };
 
 /**
@@ -156,17 +161,50 @@ export const createCliTools = ({
   run,
   state,
   note,
+  recorder,
 }: {
   root: string;
   run: Run;
   state: RunnerState;
   note: (line: string) => void;
+  recorder?: TelemetryRecorder;
 }): Tools => {
   const { dir, title } = run;
   for (const folder of ["steps", "papers"]) mkdirSync(join(dir, folder), { recursive: true });
-  if (run.stageDir) mkdirSync(join(run.stageDir, "papers"), { recursive: true });
+  if (run.stageDir) initStageHarness(run.stageDir);
   const kept = (step: string) => join(dir, "steps", `${step}.json`);
-  const telemetry = new TelemetryRecorder(dir, join(dir, "dossier"), writeAtomic);
+  const telemetry = recorder ?? new TelemetryRecorder(dir, join(dir, "dossier"), writeAtomic);
+
+  const checkWalls = () =>
+    assertHarnessWalls({
+      root,
+      runDir: dir,
+      stageDir: run.stageDir,
+      contextId: run.contextId,
+      expectedIdentity: run.dossierIdentity,
+    });
+
+  // Paths change between invocations. The actual brief, schema, assignment and cited
+  // paper contents must not. Pin the response too, so an edited cached filing is rejected.
+  const stepBinding = (seat: Seat, brief: string, schema: Schema, thread?: string) => {
+    if (!run.experimentDigest) return;
+    const normalized = run.stageDir ? brief.replaceAll(run.stageDir, "<stage>") : brief;
+    const papers = readdirSync(join(dir, "papers")).sort().filter(p => normalized.includes("/papers/" + p))
+      .map(p => [p, sha256(readFileSync(join(dir, "papers", p)))]);
+    return sha256(JSON.stringify([run.experimentDigest, seat, normalized, schema, thread, papers]));
+  };
+  const saveAnswer = (step: string, response: Submission<unknown>, binding?: string) => {
+    const data = binding ? { ...response, binding, responseDigest: sha256(JSON.stringify(response)) } : response;
+    writeAtomic(kept(step), JSON.stringify(data, null, 2));
+  };
+  const restore = <A>(step: string, binding?: string): Submission<A> => {
+    const { binding: saved, responseDigest, ...response } = JSON.parse(readFileSync(kept(step), "utf8"));
+    if ("failed" in response) throw new Error(response.failed);
+    if (binding && (saved !== binding || responseDigest !== sha256(JSON.stringify(response))))
+      throw new Error(`Checkpoint mismatch for ${step}. Start a new experiment.`);
+    restored.add(response.thread);
+    return response as Submission<A>;
+  };
 
   // Restored conversations may reference a staging directory removed on the previous exit.
   const restored = new Set<string>();
@@ -183,17 +221,20 @@ export const createCliTools = ({
     schema: Schema,
     thread?: string,
   ): Promise<Submission<A>> => {
-    if (existsSync(kept(step))) {
-      const was = JSON.parse(readFileSync(kept(step), "utf8")) as Submission<A> | { failed: string };
-      if ("failed" in was) throw new Error(was.failed);
-      restored.add(was.thread);
-      return was;
+    if (run.stageDir) {
+      brief = withVerificationProbeBrief(brief, run.stageDir, probePathFor(run.stageDir, state.aliasSeed, step));
     }
+    const binding = stepBinding(seat, brief, schema, thread);
+    if (existsSync(kept(step))) return restore<A>(step, binding);
+    checkWalls();
+    const probe = run.stageDir ? materializeVerificationProbe(run.stageDir, state.aliasSeed, step) : undefined;
     brief = refreshScope(brief, thread);
     note(`${step} starts`);
     const began = Date.now();
     try {
-      const submission = await askT3<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread);
+      const submission = await askT3<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread, telemetry.dispatch(step, seat));
+      checkWalls();
+      const receipts = probe?.readReceipts() ?? { executions: 0, failures: 0 };
       const ended = Date.now();
       const serialized = JSON.stringify(submission.value ?? "");
       telemetry.record({
@@ -210,11 +251,14 @@ export const createCliTools = ({
         outputBytes: Buffer.byteLength(serialized, "utf8"),
         threadId: submission.thread,
         threadMeta: submission.threadMeta,
+        verifyExecutions: receipts.executions,
+        verifyFailures: receipts.failures,
       });
-      writeAtomic(kept(step), JSON.stringify(submission, null, 2));
+      saveAnswer(step, submission, binding);
       note(`${step} done after ${Math.round((ended - began) / 1000)} s`);
       return submission;
     } catch (error) {
+      const receipts = probe?.readReceipts() ?? { executions: 0, failures: 0 };
       const ended = Date.now();
       telemetry.record({
         step,
@@ -229,6 +273,8 @@ export const createCliTools = ({
         brief,
         outputChars: 0,
         threadId: thread,
+        verifyExecutions: receipts.executions,
+        verifyFailures: receipts.failures,
       });
       note(`${step} failed: ${(error as Error).message}`);
       throw error;
@@ -244,12 +290,13 @@ export const createCliTools = ({
     flaw: (value: A) => string | null = () => null,
     thread?: string,
   ): Promise<Submission<A>> => {
-    if (existsSync(kept(step))) {
-      const was = JSON.parse(readFileSync(kept(step), "utf8")) as Submission<A> | { failed: string };
-      if ("failed" in was) throw new Error(was.failed);
-      restored.add(was.thread);
-      return was;
+    if (run.stageDir) {
+      brief = withVerificationProbeBrief(brief, run.stageDir, probePathFor(run.stageDir, state.aliasSeed, step));
     }
+    const binding = stepBinding(seat, brief, schema, thread);
+    if (existsSync(kept(step))) return restore<A>(step, binding);
+    checkWalls();
+    const probe = run.stageDir ? materializeVerificationProbe(run.stageDir, state.aliasSeed, step) : undefined;
     brief = refreshScope(brief, thread);
     note(`${step} starts`);
     const began = Date.now();
@@ -261,13 +308,15 @@ export const createCliTools = ({
     let secondOutChars = 0;
     let secondOutBytes = 0;
     try {
-      const first = await askT3<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread);
+      const first = await askT3<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread, telemetry.dispatch(step, seat));
+      checkWalls();
       lastThreadId = first.thread;
       const firstSerialized = JSON.stringify(first.value ?? "");
       firstOutChars = firstSerialized.length;
       firstOutBytes = Buffer.byteLength(firstSerialized, "utf8");
       const problem = flaw(first.value);
       if (problem === null) {
+        const receipts = probe?.readReceipts() ?? { executions: 0, failures: 0 };
         const ended = Date.now();
         telemetry.record({
           step,
@@ -283,8 +332,10 @@ export const createCliTools = ({
           outputBytes: firstOutBytes,
           threadId: first.thread,
           threadMeta: first.threadMeta,
+          verifyExecutions: receipts.executions,
+          verifyFailures: receipts.failures,
         });
-        writeAtomic(kept(step), JSON.stringify(first, null, 2));
+        saveAnswer(step, first, binding);
         note(`${step} done after ${Math.round((ended - began) / 1000)} s`);
         return first;
       }
@@ -298,7 +349,9 @@ export const createCliTools = ({
         retryBriefUsed,
         schema,
         first.thread,
+        telemetry.dispatch(step, seat, true),
       );
+      checkWalls();
       lastThreadId = second.thread;
       const secondSerialized = JSON.stringify(second.value ?? "");
       secondOutChars = secondSerialized.length;
@@ -308,6 +361,7 @@ export const createCliTools = ({
         note(`${step} rejected twice (${still})`);
         throw new Error(still);
       }
+      const receipts = probe?.readReceipts() ?? { executions: 0, failures: 0 };
       const ended = Date.now();
       telemetry.record({
         step,
@@ -326,11 +380,14 @@ export const createCliTools = ({
         outputBytes: secondOutBytes,
         threadId: second.thread,
         threadMeta: second.threadMeta,
+        verifyExecutions: receipts.executions,
+        verifyFailures: receipts.failures,
       });
-      writeAtomic(kept(step), JSON.stringify(second, null, 2));
+      saveAnswer(step, second, binding);
       note(`${step} done on retry after ${Math.round((ended - began) / 1000)} s`);
       return second;
     } catch (error) {
+      const receipts = probe?.readReceipts() ?? { executions: 0, failures: 0 };
       const ended = Date.now();
       telemetry.record({
         step,
@@ -348,6 +405,8 @@ export const createCliTools = ({
         outputChars: attempts > 1 ? secondOutChars : firstOutChars,
         outputBytes: attempts > 1 ? secondOutBytes : firstOutBytes,
         threadId: lastThreadId,
+        verifyExecutions: receipts.executions,
+        verifyFailures: receipts.failures,
       });
       note(`${step} failed: ${(error as Error).message}`);
       throw error;
@@ -366,19 +425,12 @@ export const createCliTools = ({
   };
 
   const paper = (name: string, words: string): string => {
-    const tamperFailed =
-      fingerprint(join(dir, "dossier")) !== run.contextId ||
-      (run.stageDir !== undefined && fingerprint(join(run.stageDir, "dossier")) !== run.contextId);
-    if (tamperFailed) {
-      throw new Error("The shared files changed while the council was working, so the AIs no longer had the same ones.");
-    }
+    checkWalls();
     const baseName = `${opaqueFileName(name)}.md`;
     const archivedFile = join(dir, "papers", baseName);
     writeAtomic(archivedFile, words);
     if (run.stageDir) {
-      const stagedFile = join(run.stageDir, "papers", baseName);
-      writeAtomic(stagedFile, words);
-      return stagedFile;
+      return writeReadOnlyStagedPaper(run.stageDir, baseName, words, writeAtomic);
     }
     return archivedFile;
   };
@@ -414,7 +466,7 @@ export type SessionRunner = {
     name: string;
     scheduledSeats?: Seat[];
     question: (seat: Seat) => { brief: string; schema: Schema };
-    flaw: (value: A) => string | null;
+    flaw: (value: A, seat: Seat) => string | null;
     allowFailover?: boolean;
     minQuorumReason?: string;
     onBackupAssigned?: (backup: Seat, originalSeatId: string) => void;
@@ -431,11 +483,12 @@ export const highStakes = (run: Pick<Run, "routing" | "preset">): boolean =>
   run.routing?.risk === "high" || run.routing?.responsibility === "high" ||
   ["lawyers", "accountants", "cross-border", "proposal", "devops", "rescue"].includes(run.preset ?? "");
 
-export const requireAll = (run: Pick<Run, "routing" | "preset" | "requireAll">): boolean => highStakes(run) || run.requireAll === true;
+export const requireAll = (run: Pick<Run, "routing" | "preset" | "requireAll">): boolean => highStakes(run) || run.routing?.allocation?.policy === "strict" || run.requireAll === true;
 
 // On high-stakes work only another explicitly configured account with identical settings can fill a slot.
+const preserveFamily = (run: Run) => highStakes(run) || run.routing?.allocation?.policy === "strict" || !!run.routing?.allocation?.heldOut;
 const equivalentBackup = (original: Seat, candidate: Seat): boolean =>
-  original.instance !== candidate.instance && original.model === candidate.model &&
+  original.instance !== candidate.instance && original.model === candidate.model && inferModelFamily(original) === inferModelFamily(candidate) &&
   isDeepStrictEqual(original.options, candidate.options);
 
 export const createSessionRunner = (
@@ -514,7 +567,7 @@ export const createSessionRunner = (
       if (state.triedBackups.includes(candidate.id)) continue;
       if (occupied.has(candidate.id)) continue;
       const original = allSeatsById.get(state.slots[slotIdx].originalSeatId)!;
-      if (highStakes(run) && !equivalentBackup(original, candidate)) continue;
+      if (preserveFamily(run) && !equivalentBackup(original, candidate)) continue;
       state.triedBackups.push(candidate.id);
       const slot = state.slots[slotIdx];
       slot.activeSeatId = candidate.id;
@@ -539,7 +592,7 @@ export const createSessionRunner = (
     name: string;
     scheduledSeats?: Seat[];
     question: (seat: Seat) => { brief: string; schema: Schema };
-    flaw: (value: A) => string | null;
+    flaw: (value: A, seat: Seat) => string | null;
     allowFailover?: boolean;
     minQuorumReason?: string;
     onBackupAssigned?: (backup: Seat, originalSeatId: string) => void;
@@ -555,7 +608,7 @@ export const createSessionRunner = (
         const slotIdx = state.slots.findIndex((s) => s.activeSeatId === seat.id);
         try {
           const { brief, schema } = question(seat);
-          given[seat.id] = await get(`${name}-${seat.id}`, seat, brief, schema, flaw);
+          given[seat.id] = await get(`${name}-${seat.id}`, seat, brief, schema, (v) => flaw(v, seat));
         } catch (error) {
           const primaryReason = (error as Error).message;
           gone.push({ seat: seat.id, reason: primaryReason });
@@ -569,7 +622,7 @@ export const createSessionRunner = (
               onBackupAssigned?.(backup, state.slots[slotIdx].originalSeatId);
               try {
                 const { brief, schema } = question(backup);
-                given[backup.id] = await get(`${name}-${backup.id}`, backup, brief, schema, flaw);
+                given[backup.id] = await get(`${name}-${backup.id}`, backup, brief, schema, (v) => flaw(v, backup));
                 replaced.push({
                   originalSeat: state.slots[slotIdx].originalSeatId,
                   reason: primaryReason,
@@ -651,7 +704,7 @@ export const createSessionRunner = (
 
     if (run.failover && run.fallbacks) {
       const backups = run.fallbacks
-        .filter((f) => !highStakes(run) || equivalentBackup(primaryArbiter, f))
+        .filter((f) => !preserveFamily(run) || equivalentBackup(primaryArbiter, f))
         .filter((f) => !activeSeatIds.has(f.id) && !orderedCandidates.some((c) => c.id === f.id))
         .sort((a, b) => {
           const score = (s: Seat) =>

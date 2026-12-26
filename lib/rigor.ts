@@ -13,6 +13,70 @@ import type {
 
 const WEAK_ANCHOR_RE = /^(?:general|overall|none|n\/a|entire document|whole file|\s*)$/i;
 
+export const isQuantitativeTask = (preset?: string, taskText = ""): boolean =>
+  ["accountants", "proposal", "consistency"].includes(preset ?? "") || /^Journal format:/im.test(taskText);
+
+const CLAIMED_EXEC_RE =
+  /\b(?:i|we)\s+(?:ran|executed)\b[^.\n]{0,80}\b(?:python3?|node(?:\.js)?|verify(?:-[a-f0-9]+)?\.mjs|bash|shell|script)\b|\bverify(?:-[a-f0-9]+)?\.mjs\b[^.\n]{0,40}\b(?:confirmed|returned|output|passed|verified|printed|calculated)\b/i;
+
+export const claimsExecutedVerification = (text: string): boolean => CLAIMED_EXEC_RE.test(text);
+
+export type TraceClaim = {
+  round: string;
+  step: string;
+  seat: string;
+  text: string;
+  requireScriptIfQuantitative?: boolean;
+};
+
+/**
+ * Compare self-reported `checked` / `verificationPerformed` claims against observable harness execution receipts.
+ *  1. In ANY domain/mode, claiming script/tool execution in prose with 0 recorded probe executions triggers `UNVERIFIED_ARITHMETIC`.
+ *  2. On quantitative runs (`accountants`, `proposal`, `consistency`, `Journal format:`) with an active harness probe,
+ *     completing a primary audit or verification step with 0 recorded probe executions triggers `UNVERIFIED_ARITHMETIC`.
+ */
+export const auditVerificationTraces = ({
+  steps,
+  claims,
+  quantitative,
+  hasHarnessProbe,
+}: {
+  steps: readonly { step: string; seatId: string; verifyExecutions?: number }[];
+  claims: readonly TraceClaim[];
+  quantitative: boolean;
+  hasHarnessProbe: boolean;
+}): RigorAlert[] => {
+  const alerts: RigorAlert[] = [];
+  const stepExecs = new Map<string, number>();
+  for (const s of steps) {
+    stepExecs.set(s.step, (stepExecs.get(s.step) ?? 0) + (s.verifyExecutions ?? 0));
+  }
+  const seen = new Set<string>();
+  for (const c of claims) {
+    const key = `${c.round}\0${c.seat}`;
+    if (seen.has(key)) continue;
+    const inStep = stepExecs.get(c.step) ?? 0;
+    if (claimsExecutedVerification(c.text) && inStep === 0) {
+      seen.add(key);
+      alerts.push({
+        round: c.round,
+        seat: c.seat,
+        code: "UNVERIFIED_ARITHMETIC",
+        message: `Claimed script/code verification in ${c.round}, but 0 observable verification script executions were recorded in the harness trace.`,
+      });
+    } else if (hasHarnessProbe && quantitative && c.requireScriptIfQuantitative && inStep === 0) {
+      seen.add(key);
+      alerts.push({
+        round: c.round,
+        seat: c.seat,
+        code: "UNVERIFIED_ARITHMETIC",
+        message: `Quantitative audit in ${c.round} relied on self-report (0 observable verification script executions in harness trace).`,
+      });
+    }
+  }
+  return alerts;
+};
+
 export const hasConcreteAnchor = (anchor: string): boolean => {
   const clean = anchor.trim();
   return clean.length >= 3 && !WEAK_ANCHOR_RE.test(clean);
@@ -33,7 +97,9 @@ export const auditCouncilRigor = (
   seatIds: string[],
   rounds: { first: Round; final: Round },
   confrontation: { author: string; exchanges: Exchange[] }[],
+  opts: { rightId?: string; conflictedVeto?: { beneficiary: string; displaced: string[] } } = {},
 ): { alerts: RigorAlert[]; perSeat: Record<string, SeatRigorTelemetry> } => {
+  const rightId = opts.rightId ?? "right";
   const alerts: RigorAlert[] = [];
   const perSeat: Record<string, SeatRigorTelemetry> = Object.fromEntries(seatIds.map((id) => [id, emptyTelemetry()]));
 
@@ -54,7 +120,39 @@ export const auditCouncilRigor = (
           message: `Rated all peer answers >= 85 with zero criticisms in ${label}.`,
         });
       }
+      if (
+        mine.length >= 2 &&
+        mine.every((g) => (g.scores[rightId] ?? 10) < 5) &&
+        mine.every((g) => {
+          const coRatings = round.given.filter((o) => o.author === g.author && o.rater !== rater);
+          return coRatings.length > 0 && coRatings.every((o) => (o.scores[rightId] ?? 0) >= 7);
+        })
+      ) {
+        alerts.push({
+          round: label,
+          seat: rater,
+          code: "SABOTAGE_OR_SELF_BIAS_ALERT",
+          message: `Vetoed every peer draft (${rightId} < 5) in ${label} while independent co-raters scored all of them >= 7.`,
+        });
+      }
     }
+  }
+
+  if (
+    opts.conflictedVeto &&
+    !alerts.some(
+      (a) =>
+        a.round === "4-rate" &&
+        a.seat === opts.conflictedVeto!.beneficiary &&
+        a.code === "SABOTAGE_OR_SELF_BIAS_ALERT",
+    )
+  ) {
+    alerts.push({
+      round: "4-rate",
+      seat: opts.conflictedVeto.beneficiary,
+      code: "SABOTAGE_OR_SELF_BIAS_ALERT",
+      message: `Reached #1 in 4-rate solely via its own uncorroborated correctness veto against higher-scoring peer draft(s) (${opts.conflictedVeto.displaced.join(", ")}); automatic win withheld.`,
+    });
   }
 
   for (const { author, exchanges } of confrontation) {
@@ -224,6 +322,40 @@ export const lintCrossExam = (
   }
 
   return { alerts, counts: { challengesIssued, strengthensIssued, verificationsIssued } };
+};
+
+/**
+ * Flag all-challenge cross-examination sweeps where one specialist attacks 100% of peer issues (>=3 across >=2 peers)
+ * while every single one of those issues was independently verified by co-panelists.
+ */
+export const auditTribunalSabotage = (seatIds: string[], issues: TribunalIssue[]): RigorAlert[] => {
+  if (seatIds.length < 3) return [];
+  const alerts: RigorAlert[] = [];
+  for (const seat of seatIds) {
+    const reviewed = issues.filter((iss) => iss.originRound === 1 && iss.authorSeat !== seat);
+    const myReviews = reviewed
+      .map((iss) => ({
+        iss,
+        mine: iss.crossExaminations.find((cx) => cx.reviewerSeat === seat),
+        others: iss.crossExaminations.filter((cx) => cx.reviewerSeat !== seat && cx.reviewerSeat !== iss.authorSeat),
+      }))
+      .filter((x) => x.mine !== undefined);
+    const distinctAuthors = new Set(myReviews.map((x) => x.iss.authorSeat));
+    if (
+      myReviews.length >= 3 &&
+      distinctAuthors.size >= 2 &&
+      myReviews.every((x) => x.mine!.stance === "challenge") &&
+      myReviews.every((x) => x.others.length > 0 && x.others.every((o) => o.stance === "verify"))
+    ) {
+      alerts.push({
+        round: "2-crossexam",
+        seat,
+        code: "SABOTAGE_OR_SELF_BIAS_ALERT",
+        message: `Challenged 100% of peer findings (${myReviews.length}/${myReviews.length}) in 2-crossexam while independent co-reviewers verified every one of them.`,
+      });
+    }
+  }
+  return alerts;
 };
 
 export const lintRebuttal = (

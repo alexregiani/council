@@ -12,6 +12,8 @@ export type Extract = {
   /** Whether the file already was text, so the AIs can read it as it is. */
   plain: boolean;
   warnings: string[];
+  pages?: { number: number; textChars: number; needsReview: boolean }[];
+  sheets?: { name: string; range?: string; filledRowsIncluded: number; truncated: boolean; formulas: number; missingValues: number }[];
 };
 
 const IMAGES = [".png", ".jpg", ".jpeg", ".webp", ".gif"];
@@ -402,6 +404,7 @@ const pdf = async (path: string): Promise<Extract> => {
     throw new Error(`${name} is a scan with no text in it. Add a text version of it (a .md or .txt with every word) and start again.`);
   }
   return {
+    pages: pages.map((text, i) => ({ number: i + 1, textChars: text.slice(text.indexOf("\n") + 1).length, needsReview: blank.includes(i + 1) })),
     text: pages.join("\n\n"),
     plain: false,
     warnings: blank.length === 0 ? [] : [`${name}: no text on page ${blank.join(", ")}. Check whether they are scans or just blank.`],
@@ -415,12 +418,15 @@ const MAX_ROWS = 2000;
 
 const workbook = async (path: string): Promise<Extract> => {
   const { read, utils } = await import("xlsx");
-  const book = read(readFileSync(path), { cellFormula: true, cellText: true });
+  const book = read(readFileSync(path), { cellFormula: true, cellText: true, sheetStubs: true });
+  const coverage: NonNullable<Extract["sheets"]> = [];
   const warnings: string[] = [];
   const sheets = book.SheetNames.map((name, index) => {
     const sheet = book.Sheets[name];
     const hidden = book.Workbook?.Sheets?.[index]?.Hidden ? " (hidden)" : "";
     const title = `## Sheet: ${name}${hidden}`;
+    const stats = { name, range: sheet["!ref"], filledRowsIncluded: 0, truncated: false, formulas: 0, missingValues: 0 };
+    coverage.push(stats);
     if (sheet["!ref"] === undefined) return `${title}\n\nEmpty.`;
     const range = utils.decode_range(sheet["!ref"]);
     const columns = Array.from({ length: range.e.c - range.s.c + 1 }, (_, at) => range.s.c + at);
@@ -432,13 +438,22 @@ const workbook = async (path: string): Promise<Extract> => {
         const cell = sheet[utils.encode_cell({ r: row, c: column })];
         if (cell === undefined) return "";
         const shown = cell.w ?? (cell.v === undefined ? "" : String(cell.v));
-        if (cell.f !== undefined && shown === "") unsaved++;
+        if (cell.f !== undefined) {
+          stats.formulas++;
+          if (shown === "" || cell.v == null || cell.t === "z") unsaved++;
+        }
+        if (cell.t === "e") stats.missingValues++;
         const formula = cell.f === undefined ? "" : ` {=${cell.f}}`;
         const note = cell.c?.map((comment: { t: string }) => comment.t).join(" ");
         return `${shown}${formula}${note ? ` [note: ${note}]` : ""}`.trim().replace(/\s+/g, " ").replaceAll("|", "\\|");
       });
       if (cells.some((cell) => cell !== "")) rows.push(`| ${row + 1} | ${cells.join(" | ")} |`);
     }
+    stats.filledRowsIncluded = rows.length;
+    stats.truncated = row <= range.e.r;
+    if (stats.missingValues) warnings.push(`${basename(path)}, ${name}: ${stats.missingValues} cell errors.`);
+    stats.missingValues += unsaved;
+    if (stats.formulas > unsaved) warnings.push(`${basename(path)}, ${name}: cached formula results were not independently recalculated. Supply a verified values-only export.`);
     if (row <= range.e.r) {
       warnings.push(`${basename(path)}, ${name}: only the first ${MAX_ROWS} filled rows are in the text. The original file has the rest.`);
     }
@@ -449,6 +464,7 @@ const workbook = async (path: string): Promise<Extract> => {
     return [title, "", `|  | ${letters.join(" | ")} |`, `|${" --- |".repeat(letters.length + 1)}`, ...rows].join("\n");
   });
   return {
+    sheets: coverage,
     text: ["Each cell shows its value, then its formula in braces.", ...sheets].join("\n\n"),
     plain: false,
     warnings,

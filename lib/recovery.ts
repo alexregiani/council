@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirS
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { errorText, limitKind, MAX_RETRIES, recoveryHint, retryTime, WINDOW_MS } from "./availability.ts";
+import { recordTrial } from "./trials.ts";
 import { writeAtomic } from "./runner.ts";
 import { holdPower, runProbe } from "./worker.ts";
 import { desktopNotice } from "./scheduler.ts";
@@ -21,7 +22,12 @@ type Pause = {
 };
 const file = (dir: string) => join(dir, "pause.json");
 const read = (dir: string): Pause | undefined => existsSync(file(dir)) ? JSON.parse(readFileSync(file(dir), "utf8")) : undefined;
-const save = (dir: string, value: Pause) => writeAtomic(file(dir), JSON.stringify(value, null, 2));
+const save = (dir: string, value: Pause) => {
+  writeAtomic(file(dir), JSON.stringify(value, null, 2));
+  if (value.state !== "retrying")
+    recordTrial(dir, value.state === "cancelled" ? "cancelled" : value.state === "exhausted" ? "expired" :
+      value.state === "manual" ? "failed" : "paused", value.kind);
+};
 const finished = (dir: string) => existsSync(join(dir, basename(dirname(dir)) === "runs" ? "result.html" : "benchmark.json"));
 const autoState = (p: Pick<Pause, "state">) => p.state === "scheduled" || p.state === "retrying";
 
@@ -135,12 +141,17 @@ export async function withRecovery<T>(dir: string, automatic: boolean, disabled:
       notify(dir, `Retry ${used}/${MAX_RETRIES} started.`);
     }
     try {
+      recordTrial(dir, "attempted", automatic ? "automatic" : previous ? "manual resume" : "initial");
       const value = await work();
+      recordTrial(dir, "completed");
       rmSync(file(dir), { force: true });
       if (previous) notify(dir, "Resumed work finished. Report ready.");
       return value;
     } catch (error) {
-      if (!existsSync(join(dir, "run.json")) && !existsSync(join(dir, "routing.json"))) throw error;
+      if (!existsSync(join(dir, "run.json")) && !existsSync(join(dir, "routing.json"))) {
+        recordTrial(dir, "excluded", "pre-dispatch validation failed");
+        throw error;
+      }
       const reason = errorText(error);
       const at = Date.now();
       const since = previous?.firstPause ?? at;

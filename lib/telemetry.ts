@@ -1,7 +1,5 @@
-// Hard quantitative telemetry recorder, statistical rollup, and CSV / multi-sheet Excel (.xlsx) exporter.
-// Every metric is measured deterministically (wall-clock timestamps, Gantt offsets, parallelism speedup,
-// retry/failover counts, prompt/dossier/paper/output byte & token metrics, native T3 thread item deltas,
-// and per-seat quality/precision joins) — persisted crash-safely in `steps/telemetry-raw.json`.
+// Logical-step timings and T3 dispatches. Token counts are character-based estimates.
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as XLSX from "xlsx";
@@ -9,6 +7,8 @@ import { limitKind } from "./availability.ts";
 import { dossierDirOf } from "./briefs.ts";
 import type {
   AnyResult,
+  Dispatch,
+  EvidenceKind,
   ExportedArtifacts,
   ModelFamily,
   PhaseTelemetry,
@@ -22,12 +22,17 @@ import type {
 } from "./types.ts";
 
 export const inferModelFamily = (seat: Pick<Seat, "model" | "instance">): ModelFamily => {
-  const s = `${seat.instance} ${seat.model}`.toLowerCase();
+  // Model identifiers take precedence over an account name (e.g. a gateway).
+  const s = seat.model.toLowerCase();
+  if (/\b(mistral|mixtral)\b/.test(s)) return "mistral";
+  if (s.includes("deepseek")) return "deepseek";
+  if (s.includes("llama")) return "meta";
+  if (s.includes("qwen")) return "qwen";
   if (/\b(grok|xai)\b/.test(s)) return "xai";
   if (s.includes("claude") || s.includes("anthropic")) return "anthropic";
   if (s.includes("gpt") || s.includes("codex") || s.includes("openai") || /\bo[134]\b/.test(s)) return "openai";
   if (s.includes("gemini") || s.includes("antigravity") || s.includes("google")) return "google";
-  return "other";
+  return seat.instance ? inferModelFamily({ instance: "", model: seat.instance }) : "other";
 };
 
 export const parseStepPhase = (step: string): { phaseIndex: number; phaseName: string } => {
@@ -111,6 +116,8 @@ export type RawStepRecord = {
   threadId?: string;
   threadLink?: string;
   threadItemsDelta?: number;
+  verifyExecutions?: number;
+  verifyFailures?: number;
 };
 
 /**
@@ -136,10 +143,13 @@ export const computeMergedActiveMs = (intervals: readonly { startMs: number; end
     }
   }
   total += curEnd - curStart;
-  return Math.max(1, total);
+  return total;
 };
 
 export type PersistedRawTelemetry = {
+  dispatches?: Dispatch[];
+  invocation?: number;
+  dispatchCoveragePartial?: boolean;
   runStartedAtMs: number;
   steps: RawStepRecord[];
   threadLastItems: Record<string, number>;
@@ -158,19 +168,14 @@ export class TelemetryRecorder {
     this.writeFn = writeFn;
     this.dossierChars = measureDossierStats(dossierDir).chars;
     if (existsSync(this.filePath)) {
-      try {
-        this.data = JSON.parse(readFileSync(this.filePath, "utf8")) as PersistedRawTelemetry;
-      } catch {
-        this.data = {
-          runStartedAtMs: Date.now(),
-          steps: [],
-          threadLastItems: {},
-          threadAccumulatedChars: {},
-        };
-      }
+      this.data = JSON.parse(readFileSync(this.filePath, "utf8")) as PersistedRawTelemetry;
+      if (!Array.isArray(this.data.steps)) throw new Error("Malformed telemetry checkpoint");
+      if (!this.data.dispatches && this.data.steps.length) this.data.dispatchCoveragePartial = true;
+      this.data.invocation = (this.data.invocation ?? 1) + 1;
     } else {
       this.data = {
         runStartedAtMs: Date.now(),
+        invocation: 1, dispatches: [],
         steps: [],
         threadLastItems: {},
         threadAccumulatedChars: {},
@@ -181,6 +186,26 @@ export class TelemetryRecorder {
 
   private flush(): void {
     this.writeFn(this.filePath, JSON.stringify(this.data, null, 2));
+  }
+
+  dispatch(step: string, seat: Seat, validation = false) {
+    return (operation: "start" | "send", continuation: boolean, message: string) => {
+      const event: Dispatch = {
+        id: randomUUID(), invocation: this.data.invocation ?? 1, step, seatId: seat.id,
+        providerInstance: seat.instance, requestedModel: seat.model, operation,
+        reason: continuation ? "continuation" : validation ? "validation" : "initial",
+        startedAtMs: Date.now(), endedAtMs: null, outcome: "pending",
+        promptChars: message.length, promptBytes: Buffer.byteLength(message),
+        providerRequests: null, billedTokens: null, cost: null,
+      };
+      (this.data.dispatches ??= []).push(event);
+      this.flush();
+      return (status: string) => {
+        event.endedAtMs = Date.now();
+        event.outcome = status;
+        this.flush();
+      };
+    };
   }
 
   record(entry: {
@@ -201,12 +226,18 @@ export class TelemetryRecorder {
     outputBytes?: number;
     threadId?: string;
     threadMeta?: { link?: string; itemCount?: number; runCount?: number };
+    verifyExecutions?: number;
+    verifyFailures?: number;
   }): void {
     const initialPromptChars = entry.brief.length;
     const retryPromptChars = entry.retryBrief ? entry.retryBrief.length : 0;
-    const promptChars = initialPromptChars + retryPromptChars;
+    const continuations = (this.data.dispatches ?? []).filter(d =>
+      d.invocation === this.data.invocation && d.step === entry.step && d.seatId === entry.seat.id &&
+      d.startedAtMs >= entry.startedAtMs && d.reason === "continuation");
+    const continuationChars = continuations.reduce((n, d) => n + d.promptChars, 0);
+    const promptChars = initialPromptChars + retryPromptChars + continuationChars;
     const promptBytes =
-      Buffer.byteLength(entry.brief, "utf8") + (entry.retryBrief ? Buffer.byteLength(entry.retryBrief, "utf8") : 0);
+      continuations.reduce((n, d) => n + d.promptBytes, 0) + Buffer.byteLength(entry.brief, "utf8") + (entry.retryBrief ? Buffer.byteLength(entry.retryBrief, "utf8") : 0);
     const paperChars = measureCitedPapersChars(entry.brief);
     const referencedFilesChars = (entry.isNewThread ? this.dossierChars : 0) + paperChars;
     const priorChars = entry.threadId && !entry.isNewThread ? (this.data.threadAccumulatedChars[entry.threadId] ?? 0) : 0;
@@ -218,11 +249,12 @@ export class TelemetryRecorder {
     const firstOutChars = entry.firstAttemptOutputChars ?? 0;
     const attempt2Input =
       entry.attempts > 1 ? attempt1Input + firstOutChars + retryPromptChars : 0;
-    const effectiveInputChars = attempt1Input + attempt2Input;
+    // Hidden T3 context is unavailable. Include observed continuation prompts only.
+    const effectiveInputChars = attempt1Input + attempt2Input + continuationChars;
 
     const totalOutputChars = firstOutChars + entry.outputChars;
-    const totalOutputBytes =
-      (entry.firstAttemptOutputBytes ?? firstOutChars) + (entry.outputBytes ?? entry.outputChars);
+    const totalOutputBytes = entry.outputBytes === undefined || (firstOutChars && entry.firstAttemptOutputBytes === undefined)
+      ? undefined : (entry.firstAttemptOutputBytes ?? 0) + entry.outputBytes;
 
     let threadItemsDelta: number | undefined;
     if (entry.threadId && entry.threadMeta?.itemCount !== undefined) {
@@ -256,15 +288,11 @@ export class TelemetryRecorder {
       ...(entry.threadId ? { threadId: entry.threadId } : {}),
       ...(entry.threadMeta?.link ? { threadLink: entry.threadMeta.link } : {}),
       ...(threadItemsDelta !== undefined ? { threadItemsDelta } : {}),
+      verifyExecutions: entry.verifyExecutions ?? 0,
+      verifyFailures: entry.verifyFailures ?? 0,
     };
 
-    // Replace existing record for same step if retried after crash, otherwise append
-    const existingIdx = this.data.steps.findIndex((s) => s.step === entry.step && s.status !== "failed");
-    if (existingIdx >= 0) {
-      this.data.steps[existingIdx] = rec;
-    } else {
-      this.data.steps.push(rec);
-    }
+    this.data.steps.push(rec);
     this.flush();
   }
 
@@ -272,6 +300,9 @@ export class TelemetryRecorder {
     return this.data;
   }
 }
+
+const sumKnown = (steps: StepTelemetry[], key: "promptBytes" | "outputBytes" | "threadItemsDelta") =>
+  steps.every(s => s[key] != null) ? steps.reduce((a, s) => a + s[key]!, 0) : null;
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
@@ -283,9 +314,9 @@ export const compileRunTelemetry = (
   run: Run,
   raw: PersistedRawTelemetry,
   result?: AnyResult,
-  modeOverride?: "council" | "tribunal" | "solo",
+  modeOverride?: RunTelemetry["mode"],
 ): RunTelemetry => {
-  const mode: "council" | "tribunal" | "solo" = modeOverride ?? (run.mode === "tribunal" ? "tribunal" : "council");
+  const mode: RunTelemetry["mode"] = modeOverride ?? (run.mode === "tribunal" ? "tribunal" : "council");
   const caseName = run.id.split("/")[0] ?? run.id;
   const preset = run.preset ?? (mode === "tribunal" ? "custom" : "none");
   const dossierStats = measureDossierStats(existsSync(join(run.dir, "dossier")) ? join(run.dir, "dossier") : dossierDirOf(run));
@@ -299,7 +330,7 @@ export const compileRunTelemetry = (
     const { phaseIndex, phaseName } = parseStepPhase(r.step);
     const plan = run.routing;
     const options = [...run.seats, ...(run.fallbacks ?? []), run.arbiter].find(s => s?.id === r.seatId)?.options;
-    const durationMs = Math.max(1, r.endedAtMs - r.startedAtMs);
+    const durationMs = Math.max(0, r.endedAtMs - r.startedAtMs);
     const estInputTokens = Math.ceil(r.effectiveInputChars / 4);
     const estOutputTokens = Math.ceil(r.outputChars / 4);
     return {
@@ -331,17 +362,25 @@ export const compileRunTelemetry = (
       status: r.status,
       ...(r.error ? { error: r.error } : {}),
       promptChars: r.promptChars,
-      promptBytes: r.promptBytes ?? Buffer.byteLength("x".repeat(0)) + r.promptChars,
+      promptBytes: r.promptBytes ?? null,
       referencedFilesChars: r.referencedFilesChars,
       outputChars: r.outputChars,
-      outputBytes: r.outputBytes ?? r.outputChars,
+      outputBytes: r.outputBytes ?? null,
       estInputTokens,
       estOutputTokens,
       estTotalTokens: estInputTokens + estOutputTokens,
-      outputCharsPerSec: round2((r.outputChars * 1000) / durationMs),
+      outputCharsPerSec: durationMs > 0 ? round2((r.outputChars * 1000) / durationMs) : null,
       ...(r.threadId ? { threadId: r.threadId } : {}),
       ...(r.threadLink ? { threadLink: r.threadLink } : {}),
       ...(r.threadItemsDelta !== undefined ? { threadItemsDelta: r.threadItemsDelta } : {}),
+      verifyExecutions: r.verifyExecutions ?? 0,
+      verifyFailures: r.verifyFailures ?? 0,
+      evidenceKind:
+        (r.verifyExecutions ?? 0) > 0
+          ? ("deterministic_script" as EvidenceKind)
+          : (r.threadItemsDelta ?? 0) > 2
+            ? ("tool_trace" as EvidenceKind)
+            : ("self_report" as EvidenceKind),
     };
   });
 
@@ -374,7 +413,7 @@ export const compileRunTelemetry = (
         validationRetries: group.reduce((acc, g) => acc + g.validationRetries, 0),
         wallClockMs,
         cumulativeComputeMs,
-        parallelismFactor: round2(cumulativeComputeMs / wallClockMs),
+        parallelismFactor: wallClockMs > 0 ? round2(cumulativeComputeMs / wallClockMs) : null,
         meanStepMs: Math.round(cumulativeComputeMs / group.length),
         minStepMs: Math.min(...durations),
         maxStepMs: Math.max(...durations),
@@ -419,7 +458,7 @@ export const compileRunTelemetry = (
     const roleKey =
       isTribunalResult(result) && result.arbiter.id === seat.id
         ? "arbiter"
-        : (roleObj?.key ?? roleObj?.title ?? (mode === "solo" ? "solo" : "generalist"));
+        : (roleObj?.key ?? roleObj?.title ?? (mode === "solo" || mode === "judge" ? mode : "generalist"));
 
     let round2Score: number | null = null;
     let round4Score: number | null = null;
@@ -488,14 +527,15 @@ export const compileRunTelemetry = (
       meanTurnMs: mySteps.length > 0 ? Math.round(totalComputeMs / mySteps.length) : 0,
       maxTurnMs: mySteps.length > 0 ? Math.max(...mySteps.map((s) => s.durationMs)) : 0,
       promptChars: mySteps.reduce((a, s) => a + s.promptChars, 0),
-      promptBytes: mySteps.reduce((a, s) => a + s.promptBytes, 0),
+      promptBytes: sumKnown(mySteps, "promptBytes"),
       referencedFilesChars: mySteps.reduce((a, s) => a + s.referencedFilesChars, 0),
       outputChars: mySteps.reduce((a, s) => a + s.outputChars, 0),
-      outputBytes: mySteps.reduce((a, s) => a + s.outputBytes, 0),
+      outputBytes: sumKnown(mySteps, "outputBytes"),
       estInputTokens,
       estOutputTokens,
       estTotalTokens: estInputTokens + estOutputTokens,
-      threadItemsTotal: mySteps.reduce((a, s) => a + (s.threadItemsDelta ?? 0), 0),
+      threadItemsTotal: sumKnown(mySteps, "threadItemsDelta"),
+      verifyExecutions: mySteps.reduce((a, s) => a + s.verifyExecutions, 0),
       challengesIssued: rigor?.challengesIssued ?? 0,
       strengthensIssued: rigor?.strengthensIssued ?? 0,
       verificationsIssued: rigor?.verificationsIssued ?? 0,
@@ -520,11 +560,11 @@ export const compileRunTelemetry = (
     };
   });
 
-  const calendarSpanMs = Math.max(1, finalMs - originMs);
+  const calendarSpanMs = Math.max(0, finalMs - originMs);
   const wallClockMs =
     orderedRaw.length > 0
       ? computeMergedActiveMs(orderedRaw.map((s) => ({ startMs: s.startedAtMs, endMs: s.endedAtMs })))
-      : calendarSpanMs;
+      : 0;
   const cumulativeComputeMs = steps.reduce((a, s) => a + s.durationMs, 0);
   const estInputTokens = steps.reduce((a, s) => a + s.estInputTokens, 0);
   const estOutputTokens = steps.reduce((a, s) => a + s.estOutputTokens, 0);
@@ -540,14 +580,17 @@ export const compileRunTelemetry = (
     startedAtIso: new Date(originMs).toISOString(),
     endedAtIso: new Date(finalMs).toISOString(),
     tokenMethod: "utf8_char_div_4_heuristic",
+    dispatches: raw.dispatches ?? [],
     summary: {
       wallClockMs,
-      wallClockSec: round2(wallClockMs / 1000),
+      wallClockSec: wallClockMs / 1000,
       calendarSpanMs,
-      calendarSpanSec: round2(calendarSpanMs / 1000),
+      calendarSpanSec: calendarSpanMs / 1000,
       cumulativeComputeMs,
       cumulativeComputeSec: round2(cumulativeComputeMs / 1000),
-      parallelismSpeedup: round2(cumulativeComputeMs / wallClockMs),
+      t3Turns: raw.dispatchCoveragePartial ? null : raw.dispatches?.length ?? null,
+      providerRequests: null, billedTokens: null, cost: null,
+      computeOverlap: wallClockMs > 0 ? round2(cumulativeComputeMs / wallClockMs) : null,
       totalCalls: steps.length,
       succeededCalls: steps.filter((s) => s.status !== "failed").length,
       failedCalls: steps.filter((s) => s.status === "failed").length,
@@ -557,14 +600,14 @@ export const compileRunTelemetry = (
       dossierChars: dossierStats.chars,
       estDossierTokens: Math.ceil(dossierStats.chars / 4),
       totalPromptChars: steps.reduce((a, s) => a + s.promptChars, 0),
-      totalPromptBytes: steps.reduce((a, s) => a + s.promptBytes, 0),
+      totalPromptBytes: sumKnown(steps, "promptBytes"),
       totalReferencedFilesChars: steps.reduce((a, s) => a + s.referencedFilesChars, 0),
       totalOutputChars: steps.reduce((a, s) => a + s.outputChars, 0),
-      totalOutputBytes: steps.reduce((a, s) => a + s.outputBytes, 0),
+      totalOutputBytes: sumKnown(steps, "outputBytes"),
       estInputTokens,
       estOutputTokens,
       estTotalTokens: estInputTokens + estOutputTokens,
-      totalThreadItems: steps.reduce((a, s) => a + (s.threadItemsDelta ?? 0), 0),
+      totalThreadItems: sumKnown(steps, "threadItemsDelta"),
       finalDeliverableChars: deliverableText.length,
       finalDeliverableWords: words,
     },
@@ -577,11 +620,20 @@ export const compileRunTelemetry = (
 export const toCsv = (headers: string[], rows: (string | number | boolean | null | undefined)[][]): string => {
   const esc = (v: string | number | boolean | null | undefined): string => {
     if (v === null || v === undefined) return "";
-    const s = String(v);
+    // CSV has no cell types. Keep formulas inert in spreadsheet viewers. JSON is lossless.
+    const s = typeof v === "string" && /^(?:[\t\r\n]|[\s\u0000-\u001f]*[=+\-@＝＋－＠])/.test(v) ? "'" + v : String(v);
     return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
   };
   return [headers.map(esc).join(","), ...rows.map((row) => row.map(esc).join(","))].join("\n") + "\n";
 };
+
+export const DISPATCH_HEADERS = ["run_id", "dispatch_id", "invocation", "step", "seat", "provider", "requested_model",
+  "operation", "reason", "started_at_ms", "ended_at_ms", "outcome", "prompt_chars", "prompt_bytes",
+  "provider_requests", "billed_tokens", "cost"];
+export const dispatchRows = (t: Pick<RunTelemetry, "runId" | "dispatches">) => t.dispatches.map(d => [
+  t.runId, d.id, d.invocation, d.step, d.seatId, d.providerInstance, d.requestedModel, d.operation,
+  d.reason, d.startedAtMs, d.endedAtMs, d.outcome, d.promptChars, d.promptBytes, d.providerRequests, d.billedTokens, d.cost,
+]);
 
 export const STEP_CSV_HEADERS = [
   "run_id",
@@ -603,7 +655,7 @@ export const STEP_CSV_HEADERS = [
   "end_offset_sec",
   "duration_ms",
   "duration_sec",
-  "attempts",
+  "validation_attempts",
   "validation_retries",
   "status",
   "prompt_chars",
@@ -616,9 +668,9 @@ export const STEP_CSV_HEADERS = [
   "est_total_tokens",
   "output_chars_per_sec",
   "thread_items_delta",
-  "thread_id",
   "limit_kind", "routing_source", "matched_dossiers",
   "routing_policy", "difficulty", "risk", "responsibility", "model_tier", "requested_effort",
+  "verify_executions", "verify_failures", "evidence_kind",
 ];
 
 export const stepToRow = (s: StepTelemetry): (string | number | boolean | null)[] => [
@@ -637,10 +689,10 @@ export const stepToRow = (s: StepTelemetry): (string | number | boolean | null)[
   s.modelFamily,
   s.startedAtIso,
   s.endedAtIso,
-  round2(s.startOffsetMs / 1000),
-  round2(s.endOffsetMs / 1000),
+  s.startOffsetMs / 1000,
+  s.endOffsetMs / 1000,
   s.durationMs,
-  round2(s.durationMs / 1000),
+  s.durationMs / 1000,
   s.attempts,
   s.validationRetries,
   s.status,
@@ -654,10 +706,10 @@ export const stepToRow = (s: StepTelemetry): (string | number | boolean | null)[
   s.estTotalTokens,
   s.outputCharsPerSec,
   s.threadItemsDelta ?? null,
-  s.threadId ?? null,
   s.error ? limitKind(s.error) ?? null : null, s.routing?.source ?? null, s.routing?.cases ?? null,
   s.routing?.policy ?? null, s.routing?.difficulty ?? null, s.routing?.risk ?? null,
   s.routing?.responsibility ?? null, s.routing?.tier ?? null, s.routing?.effort ?? null,
+  s.verifyExecutions, s.verifyFailures, s.evidenceKind,
 ];
 
 export const PHASE_CSV_HEADERS = [
@@ -667,7 +719,7 @@ export const PHASE_CSV_HEADERS = [
   "preset",
   "phase_index",
   "phase_name",
-  "calls_count",
+  "steps_count",
   "succeeded_count",
   "failed_count",
   "validation_retries",
@@ -747,7 +799,7 @@ export const SEAT_CSV_HEADERS = [
   "is_winner",
   "issues_raised",
   "issues_adopted",
-  "adoption_precision_pct",
+  "adoption_rate_pct",
   "quotes_verified",
   "quote_verified_pct",
   "rubric_independence",
@@ -755,6 +807,7 @@ export const SEAT_CSV_HEADERS = [
   "rubric_grounding",
   "rubric_coherence",
   "rubric_avg",
+  "verify_executions",
 ];
 
 export const seatToRow = (t: RunTelemetry, s: SeatTelemetrySummary): (string | number | boolean | null)[] => [
@@ -806,6 +859,7 @@ export const seatToRow = (t: RunTelemetry, s: SeatTelemetrySummary): (string | n
   s.rubricGrounding,
   s.rubricCoherence,
   s.rubricAvg,
+  s.verifyExecutions,
 ];
 
 /** Write `telemetry.json` plus `deliverables/telemetry-*.csv` and `deliverables/telemetry.xlsx`. */
@@ -827,7 +881,7 @@ export const exportRunTelemetryFiles = (
   writeFileSync(join(outDir, "telemetry-seats.csv"), toCsv(SEAT_CSV_HEADERS, seatsRows));
 
   const wb = XLSX.utils.book_new();
-  const summaryRows: (string | number)[][] = [
+  const summaryRows: (string | number | null)[][] = [
     ["Metric", "Value"],
     ["Run ID", telemetry.runId],
     ["Case", telemetry.caseName],
@@ -839,10 +893,12 @@ export const exportRunTelemetryFiles = (
     ["Active Wall-Clock Seconds (excl. resume idle gaps)", telemetry.summary.wallClockSec],
     ["Calendar Span Seconds", telemetry.summary.calendarSpanSec],
     ["Cumulative Compute Seconds", telemetry.summary.cumulativeComputeSec],
-    ["Parallelism Speedup (x)", telemetry.summary.parallelismSpeedup],
-    ["Total LLM Calls", telemetry.summary.totalCalls],
-    ["Succeeded Calls", telemetry.summary.succeededCalls],
-    ["Failed Calls", telemetry.summary.failedCalls],
+    ["Compute overlap (x)", telemetry.summary.computeOverlap],
+    ["T3 dispatches", telemetry.summary.t3Turns ?? "unavailable"],
+    ["Provider requests, tokens and charges", "unknown"],
+    ["Logical steps", telemetry.summary.totalCalls],
+    ["Succeeded steps", telemetry.summary.succeededCalls],
+    ["Failed steps", telemetry.summary.failedCalls],
     ["Validation Retries", telemetry.summary.totalValidationRetries],
     ["Failovers", telemetry.summary.failoverCount],
     ["Dossier Files", telemetry.summary.dossierFiles],
@@ -853,7 +909,8 @@ export const exportRunTelemetryFiles = (
     ["Est. Total Input Tokens", telemetry.summary.estInputTokens],
     ["Est. Total Output Tokens", telemetry.summary.estOutputTokens],
     ["Est. Total Tokens", telemetry.summary.estTotalTokens],
-    ["Total Thread Tool/Reasoning Items", telemetry.summary.totalThreadItems],
+    ["Observed thread item deltas", telemetry.summary.totalThreadItems],
+    ["Observable Verification Script Executions", telemetry.steps.reduce((a, s) => a + s.verifyExecutions, 0)],
     ["Final Deliverable Words", telemetry.summary.finalDeliverableWords],
     ["Final Deliverable Chars", telemetry.summary.finalDeliverableChars],
   ];
@@ -861,11 +918,15 @@ export const exportRunTelemetryFiles = (
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([PHASE_CSV_HEADERS, ...phasesRows]), "Phases");
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([SEAT_CSV_HEADERS, ...seatsRows]), "Seats");
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([STEP_CSV_HEADERS, ...stepsRows]), "Steps");
+  const dispatches = dispatchRows(telemetry);
+  writeFileSync(join(outDir, "telemetry-dispatches.csv"), toCsv(DISPATCH_HEADERS, dispatches));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([DISPATCH_HEADERS, ...dispatches]), "Dispatches");
   const xlsxBuf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Buffer;
   writeFileSync(join(outDir, "telemetry.xlsx"), xlsxBuf);
 
   const base: ExportedArtifacts = artifacts ?? { files: [], checks: [] };
   const addedFiles: ExportedArtifacts["files"] = [
+    { path: "deliverables/telemetry-dispatches.csv", kind: "csv" },
     { path: "deliverables/telemetry.xlsx", kind: "xlsx" },
     { path: "deliverables/telemetry-phases.csv", kind: "csv" },
     { path: "deliverables/telemetry-seats.csv", kind: "csv" },
@@ -878,7 +939,7 @@ export const exportRunTelemetryFiles = (
     kind: "telemetry_export",
     target: "deliverables/telemetry.xlsx",
     passed: true,
-    detail: `Exported ${telemetry.steps.length} step(s), ${telemetry.phases.length} phase(s), and ${telemetry.seats.length} seat(s) (${telemetry.summary.wallClockSec}s wall-clock, ${telemetry.summary.parallelismSpeedup}x speedup, ~${telemetry.summary.estTotalTokens.toLocaleString()} est. tokens).`,
+    detail: `Exported ${telemetry.steps.length} step(s), ${telemetry.phases.length} phase(s), and ${telemetry.seats.length} seat(s) (${telemetry.summary.wallClockSec}s wall-clock, ${telemetry.summary.computeOverlap ?? "unknown"}x overlap, ~${telemetry.summary.estTotalTokens.toLocaleString()} est. tokens).`,
   });
   return base;
 };

@@ -1,0 +1,160 @@
+{
+  "revision": "f753b343ad3c56f80e4df9f6aa0b75f7d2889a22",
+  "synthetic": true,
+  "harm": {
+    "preferredByAll": "B",
+    "reportedWinner": "A",
+    "scores": [
+      76,
+      70
+    ],
+    "winnerCriticalFlags": 3,
+    "winnerPairwiseWinPct": 100,
+    "reductionWhenBaselineHasZero": -100,
+    "pointsPerMinute": 760,
+    "actualPointsPerMinute": 2280,
+    "pointsPer10k": 760,
+    "actualPointsPer10k": 1520
+  },
+  "emptyQuoteAndTies": {
+    "judges": 3,
+    "markedVerified": 3,
+    "identicalAxisScores": true,
+    "pairwise": {
+      "rowId": "A",
+      "colId": "B",
+      "wins": 0,
+      "ties": 0,
+      "losses": 3,
+      "winRatePct": 0
+    },
+    "liftWithoutSolo": 0
+  },
+  "family": {
+    "otherFamilyScoreHeldAt": 60,
+    "sameFamilyRaw": [
+      50,
+      90
+    ],
+    "reportedCrossFamily": [
+      55,
+      75
+    ],
+    "noOutsideJudge": 80
+  },
+  "dispersion": {
+    "raw": [
+      50,
+      100
+    ],
+    "rawSampleSD": 35.36,
+    "reportedAdjustedSD": 0
+  },
+  "twoSeats": {
+    "lowerRatedCorrectness": 3,
+    "higherRatedCorrectness": 9,
+    "close": true,
+    "includedInTie": true
+  },
+  "journal": {
+    "cent": {
+      "kind": "journal_balance",
+      "target": "Table",
+      "passed": true,
+      "detail": "Journal entries balance across 2 line(s): Debits 10.01 = Credits 10.00."
+    },
+    "omitted": {
+      "kind": "journal_balance",
+      "target": "Table",
+      "passed": true,
+      "detail": "Journal entries balance across 2 line(s): Debits 100.00 = Credits 100.00."
+    },
+    "parsedEuropeanAmount": 1.23456,
+    "oneCentCases": {
+      "range": "whole dollars 1 through 1000 plus 0.01 versus whole dollars",
+      "falsePasses": 919,
+      "total": 1000
+    },
+    "positiveControl": true,
+    "negativeControl": false
+  },
+  "routing": {
+    "plain": {
+      "risk": "low",
+      "tier": "economy"
+    },
+    "explicit": {
+      "risk": "high",
+      "tier": "premium"
+    },
+    "synthetic8": "economy",
+    "seven": null,
+    "ifIndependentZeroFailuresUpper95": 0.31234397806636793,
+    "minNForUpperBelowOnePercent": 299,
+    "neutralWorkbooks": [
+      {
+        "rows": 1098,
+        "risk": "low",
+        "tier": "standard"
+      },
+      {
+        "rows": 1099,
+        "risk": "high",
+        "tier": "premium"
+      }
+    ]
+  },
+  "input": {
+    "planWarning": "data.xlsx, Sheet: only the first 2000 filled rows are in the text. The original file has the rest.",
+    "highRiskTextPresentInExtract": false,
+    "originalRetained": true,
+    "indexCallsItFullText": true,
+    "planRisk": "high",
+    "benchmarkRisk": "high",
+    "benchmarkShowsWarning": false
+  },
+  "resume": {
+    "alteredAnswerAccepted": true,
+    "staleJudgeCheckpoints": 2,
+    "completedJudges": 3,
+    "startLaterThanFirstContenderEnd": true
+  },
+  "benchmarkCost": {
+    "dispatchedT3Turns": 6,
+    "contenderStepsInXlsx": 2,
+    "judgeRecords": 4
+  },
+  "callCount": {
+    "startAndSend": 5,
+    "loggedSteps": 3,
+    "sumAttempts": 3
+  },
+  "timeline": {
+    "calendarSeconds": 10802,
+    "activeSeconds": 2,
+    "viewBoxWidth": 740,
+    "secondBarX": 2322405
+  },
+  "history": {
+    "attemptedRuns": 2,
+    "exportedRuns": 1,
+    "inferredRows": 12,
+    "promptChars": [
+      2400
+    ],
+    "estimatedInputs": [
+      1500
+    ],
+    "hasProvenance": false
+  },
+  "repair": {
+    "risk": "high",
+    "approvals": 0,
+    "fatalReports": 3,
+    "unchanged": true,
+    "status": "repaired",
+    "lastStep": "6-repair",
+    "greenBadge": true,
+    "journalCheck": false
+  }
+}

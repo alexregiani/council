@@ -20,25 +20,28 @@ const segment: Segment = {
 
 test("learning compares matched dossiers once, excludes partial judges, and rejects weak quality", () => {
   const samples = Array.from({ length: 8 }, (_, i) => example(segment, i));
-  assert.equal(evaluate(segment, samples).recommended, "economy");
+  assert.equal(evaluate(segment, samples).shadowCandidate, "economy");
   const repeated = Array.from({ length: 100 }, () => example(segment, 0));
   assert.equal(evaluate(segment, repeated).cases, 1);
-  assert.equal(evaluate(segment, repeated).recommended, undefined);
+  assert.equal(evaluate(segment, repeated).shadowCandidate, undefined);
   samples[0].results.economy!.critical = 1;
-  assert.equal(evaluate(segment, samples).recommended, "standard");
+  assert.equal(evaluate(segment, samples).shadowCandidate, "standard");
+  const repeat = { ...example(segment, 0), completedAt: new Date(100000).toISOString() };
+  assert.equal(evaluate(segment, [repeat, ...samples]).shadowCandidate, "standard");
+  assert.equal(evaluate(segment, [...samples, repeat]).cases, 8);
   samples[0].results.standard!.score = 84;
-  assert.equal(evaluate(segment, samples).recommended, "premium");
+  assert.equal(evaluate(segment, samples).shadowCandidate, "premium");
   samples[0].results.standard!.score = 90;
   samples[0].results.standard!.correctness = 7.9;
-  assert.equal(evaluate(segment, samples).recommended, "premium");
+  assert.equal(evaluate(segment, samples).shadowCandidate, "premium");
   samples[0].judgeFamilies = ["google", "google"];
   assert.equal(evaluate(segment, samples).cases, 7);
   samples[0] = example(segment, 0);
   delete samples[0].results.premium;
-  assert.equal(evaluate(segment, samples).recommended, undefined);
+  assert.equal(evaluate(segment, samples).shadowCandidate, undefined);
 });
 
-test("real routing reads the local matched history and changes both model and effort, without crossing a risk floor", t => {
+test("shadow calibration never overrides routing rules or risk floors", t => {
   const root = mkdtempSync(join(tmpdir(), "learned-route-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const roster: Roster = JSON.parse(readFileSync(join(import.meta.dirname, "..", "seats.json"), "utf8"));
@@ -55,10 +58,16 @@ test("real routing reads the local matched history and changes both model and ef
     writeFileSync(join(dir, "benchmark.json"), "{}");
   };
   for (let i = 0; i < 8; i++) save(example(key, i));
+  const marker = join(root, "cases", "sample", "eval-split.json");
+  for (const body of ['{"split":"holdout"}', '{"split":"validation"}', "corrupt"]) {
+    writeFileSync(marker, body);
+    assert.equal(route().decision.evidence?.cases, 0);
+  }
+  writeFileSync(marker, '{"split":"dev"}');
   const learned = route();
-  assert.equal(learned.decision.source, "learned");
-  assert.equal(learned.seats[0].model, "gpt-6-luna");
-  assert.equal(learned.seats[0].options.reasoningEffort, "low");
+  assert.equal(learned.decision.evidence?.shadowCandidate, "economy");
+  assert.equal(learned.decision.source, "rules");
+  assert.deepEqual(learned.seats, initial.seats);
   const different = routeModels(roster, root, {}, { root, preset: "agency" });
   assert.equal(different.decision.source, "rules");
   const holdout = routeModels(roster, root, {}, { root, preset: "design", excludeContext: "00000001" });
@@ -68,7 +77,8 @@ test("real routing reads the local matched history and changes both model and ef
   bad.results.economy!.critical = 1;
   bad.results.standard!.critical = 1;
   save(bad);
-  assert.equal(route().seats[0].model, "gpt-6.3-astra");
+  assert.equal(route().decision.evidence?.shadowCandidate, "premium");
+  assert.deepEqual(route().seats, initial.seats);
   roster.seats[0].model = "new-premium-model";
   assert.equal(route().decision.evidence?.cases, 0);
   for (const text of ["Proofread a client contract", "Rewrite my taxes", "Summarize VAT", "Traducir el acuerdo",

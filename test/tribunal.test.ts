@@ -1,3 +1,4 @@
+import { separateArbiter } from "./stand-in.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -296,6 +297,7 @@ test("CLI runs tribunal mode start, failover, crash-safe resume, and presets end
   const runCli = (...args: string[]) =>
     spawnSync(process.execPath, [join(root, "bin", "council.ts"), ...args], { env, encoding: "utf8" });
 
+  separateArbiter(root);
   const presetsOut = runCli("presets");
   assert.equal(presetsOut.status, 0);
   assert.match(presetsOut.stdout, /"id": "lawyers"/);
@@ -338,6 +340,9 @@ test("self-improve snapshots Council codebase safely (including SKILL.md, exclud
   assert.equal(dry.status, 0, dry.stderr);
   const dryJson = JSON.parse(dry.stdout);
   assert.equal(dryJson.web, true);
+  assert.match(dryJson.nextCommand, /--rotation balanced/);
+  const planFromNext = runCli("plan", "self-improve", "--mode", "tribunal", "--preset", "self-improve", "--rotation", "balanced", "--web");
+  assert.equal(planFromNext.status, 0, planFromNext.stderr);
   assert.ok(existsSync(join(root, "cases", "self-improve", "sources", "lib", "council.ts")));
   assert.ok(existsSync(join(root, "cases", "self-improve", "sources", "SKILL.md")));
   assert.ok(!existsSync(join(root, "cases", "self-improve", "sources", "cases")));

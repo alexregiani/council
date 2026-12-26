@@ -10,6 +10,8 @@ const listed = (names: string[]): string =>
 const verdict = ({ standings, close, names, stoppedEarly }: Result): string => {
   const [first, second] = standings;
   const earlyNote = stoppedEarly ? " Stopped early after Round 2 under --quick (unanimous high-confidence consensus)." : "";
+  if (standings.every(s => s.wrongFor.length)) return "All drafts require review.";
+  if (standings.length === 2 && second.wrongFor.length) return "Only one draft cleared the correctness threshold.";
   if (standings.length === 2) {
     return close
       ? `Only two answers were left, and their authors do not agree on which is better. Read both.${earlyNote}`
@@ -33,7 +35,7 @@ const agreement = ({ agreed }: Result): string => {
     : "They still come to different conclusions.";
 };
 
-const warnings = ({ absent, replaced = [], names, standings }: Result): string[] => [
+const warnings = ({ absent, replaced = [], names, standings, conflictedVeto }: Result): string[] => [
   ...absent.map(({ seat, reason }) => {
     const wrote = standings.some((each) => each.seat === seat) ? " Its last answer stayed in the race." : "";
     return `${names[seat] ?? seat} had to stop before the end: ${reason}${wrote}`;
@@ -42,9 +44,14 @@ const warnings = ({ absent, replaced = [], names, standings }: Result): string[]
     ({ originalSeat, replacementSeat, reason }) =>
       `Failover: ${names[replacementSeat] ?? replacementSeat} replaced ${names[originalSeat] ?? originalSeat} (${reason}).`,
   ),
+  ...(conflictedVeto
+    ? [
+        `${names[conflictedVeto.beneficiary] ?? conflictedVeto.beneficiary} reached first place only via its own uncorroborated correctness veto against ${listed(conflictedVeto.displaced.map((id) => names[id] ?? id))}. Automatic win withheld for human review.`,
+      ]
+    : []),
   ...(standings[0].wrongFor.length === 0
     ? []
-    : [`${listed(standings[0].wrongFor.map((id) => names[id]))} would not rely on this answer, although it came out best.`]),
+    : [`${listed(standings[0].wrongFor.map((id) => names[id]))} would not rely on the highest-ranked draft.`]),
 ];
 
 const councilHow = (seatCount: number): string =>
@@ -77,12 +84,15 @@ const peerSummaryText = (iss: TribunalIssue): string => {
 // --- Classic Council Text ---
 
 export const text = (result: Result): string => {
-  const { title, answer, unsure, winner, standings, confrontation, disputed, names, rounds, rigor, tied } = result;
+  const { title, answer, unsure, winner, standings, confrontation, disputed, names, rounds, rigor, tied, conflictedVeto } = result;
   const section = (heading: string, lines: string[]) => (lines.length === 0 ? [] : [`# ${heading}`, lines.join("\n")]);
   const lead =
-    tied || (standings.length === 2 && result.close)
-      ? `No clear winner. ${verdict(result)} ${agreement(result)}`
-      : `Best answer: ${names[winner]}. ${verdict(result)} ${agreement(result)}`;
+    conflictedVeto
+      ? `No clear winner (conflicted unilateral veto — human review required). ${verdict(result)} ${agreement(result)}`
+      : tied || (standings.length === 2 && result.close && winner)
+        ? `No clear winner. ${verdict(result)} ${agreement(result)}`
+        : winner ? `Best answer: ${names[winner]}. ${verdict(result)} ${agreement(result)}`
+        : "No eligible answer. Human review required.";
   return `${[
     `# ${title}`,
     lead,
@@ -194,6 +204,8 @@ export const tribunalText = (result: TribunalResult): string => {
       ? [
           "# Post-Synthesis Verification",
           `- Status: **${result.verification.status.toUpperCase()}** (${result.verification.approvals}/${result.verification.reviewers} immediate approvals)`,
+          ...(result.verification.reasons ?? []).map(reason => "- " + reason),
+          ...(result.verification.finalReview ? [`- Final approvals: ${result.verification.finalReview.approvals}/${result.verification.finalReview.reviewers}`] : []),
           ...(result.verification.resolutions ?? []).map(
             (r) => `- ${r.id} [${r.action.toUpperCase()}] (${r.summary}): ${r.explanation}`,
           ),
@@ -412,7 +424,7 @@ footer p + p { margin-top: 6px; }
 const renderTelemetryHtml = (telemetry?: RunTelemetry): string => {
   if (!telemetry || telemetry.steps.length === 0) return "";
   const s = telemetry.summary;
-  const totalSpanMs = Math.max(1, s.wallClockMs);
+  const totalSpanMs = Math.max(1, s.calendarSpanMs);
   const rowH = 26;
   const svgH = Math.max(80, telemetry.steps.length * rowH + 28);
   const ganttRows = telemetry.steps
@@ -432,7 +444,7 @@ const renderTelemetryHtml = (telemetry?: RunTelemetry): string => {
   const phaseRows = telemetry.phases
     .map(
       (ph) =>
-        `<tr><td><code>${escape(ph.phaseName)}</code></td><td>${ph.callsCount}</td><td>${(ph.wallClockMs / 1000).toFixed(1)}s</td><td>${(ph.cumulativeComputeMs / 1000).toFixed(1)}s</td><td><b>${ph.parallelismFactor.toFixed(2)}x</b></td><td>${escape(ph.stragglerSeat)}</td><td>${ph.estTotalTokens.toLocaleString()}</td></tr>`,
+        `<tr><td><code>${escape(ph.phaseName)}</code></td><td>${ph.callsCount}</td><td>${(ph.wallClockMs / 1000).toFixed(1)}s</td><td>${(ph.cumulativeComputeMs / 1000).toFixed(1)}s</td><td><b>${ph.parallelismFactor == null ? "N/A" : ph.parallelismFactor.toFixed(2) + "x"}</b></td><td>${escape(ph.stragglerSeat)}</td><td>${ph.estTotalTokens.toLocaleString()}</td></tr>`,
     )
     .join("");
 
@@ -443,19 +455,19 @@ const renderTelemetryHtml = (telemetry?: RunTelemetry): string => {
     )
     .join("");
 
-  return `<details><summary><span>Hard Telemetry &amp; Execution Gantt<small>${s.wallClockSec}s wall-clock · ${s.parallelismSpeedup}x parallel speedup · ${s.totalCalls} LLM turns · ~${s.estTotalTokens.toLocaleString()} est. tokens (CSV + .xlsx in deliverables/)</small></span></summary><div class="inside">
+  return `<details><summary><span>Hard Telemetry &amp; Execution Gantt<small>${s.wallClockSec}s active · ${s.calendarSpanSec}s elapsed · ${s.computeOverlap == null ? "N/A" : s.computeOverlap + "x"} overlap · ${s.totalCalls} steps · ${s.t3Turns ?? "unknown"} T3 dispatches · ~${s.estTotalTokens.toLocaleString()} est. tokens (CSV + .xlsx in deliverables/)</small></span></summary><div class="inside">
     <div class="card" style="margin-top:10px">
       <svg viewBox="0 0 740 ${svgH}" style="width:100%;height:auto;display:block" role="img">
         <line x1="190" y1="12" x2="620" y2="12" stroke="#94a3b8" />
         <text x="190" y="9" font-size="10" fill="currentColor">0s</text>
-        <text x="620" y="9" font-size="10" fill="currentColor" text-anchor="end">${s.wallClockSec}s</text>
+        <text x="620" y="9" font-size="10" fill="currentColor" text-anchor="end">${s.calendarSpanSec}s</text>
         ${ganttRows}
       </svg>
     </div>
     <h4>Phase Latency &amp; Parallelism Waterfall</h4>
-    <div class="wide"><table><thead><tr><th>Phase</th><th>Calls</th><th>Wall-Clock</th><th>Sum Compute</th><th>Speedup</th><th>Straggler</th><th>Est. Tokens</th></tr></thead><tbody>${phaseRows}</tbody></table></div>
+    <div class="wide"><table><thead><tr><th>Phase</th><th>Steps</th><th>Wall-Clock</th><th>Sum Compute</th><th>Overlap</th><th>Straggler</th><th>Est. Tokens</th></tr></thead><tbody>${phaseRows}</tbody></table></div>
     <h4>Per-Seat Compute, Tokens &amp; Rigor</h4>
-    <div class="wide"><table><thead><tr><th>Seat &amp; Model</th><th>Turns</th><th>Retries</th><th>Compute</th><th>Est. Tokens</th><th>R2 Stances</th></tr></thead><tbody>${seatRows}</tbody></table></div>
+    <div class="wide"><table><thead><tr><th>Seat &amp; Model</th><th>Steps</th><th>Retries</th><th>Compute</th><th>Est. Tokens</th><th>R2 Stances</th></tr></thead><tbody>${seatRows}</tbody></table></div>
   </div></details>`;
 };
 
@@ -478,8 +490,11 @@ const renderArtifactsHtml = (artifacts?: Result["artifacts"]): string => {
 };
 
 export const page = (result: Result): string => {
-  const { title, answer, unsure, winner, disputed, others, names, rounds, contextId, rigor, standings, close, tied, artifacts } = result;
-  const heading = tied || (standings.length === 2 && close) ? "No clear winner" : `Best answer: ${names[winner]}`;
+  const { title, answer, unsure, winner, disputed, others, names, rounds, contextId, rigor, standings, close, tied, conflictedVeto, artifacts } = result;
+  const heading = conflictedVeto
+    ? "No clear winner (conflicted veto — human review required)"
+    : tied || (standings.length === 2 && close && winner) ? "No clear winner"
+    : winner ? `Best answer: ${names[winner]}` : "No eligible answer";
   return `<!doctype html>
 <html>
 <head>
@@ -504,7 +519,7 @@ ${
     : `<h2>Still disputed</h2>${disputed
         .map(
           ({ from, problem, reply, why }) =>
-            `<div class="exchange"><p><b>${escape(names[from])}</b> ${escape(problem)}</p>${reply === "" ? "" : `<p class="reply"><b>${escape(names[winner])}</b> ${escape(reply)}</p>`}<p class="reply dim">${escape(why)}</p></div>`,
+            `<div class="exchange"><p><b>${escape(names[from])}</b> ${escape(problem)}</p>${reply === "" ? "" : `<p class="reply"><b>${escape(winner ? names[winner] : "Reviewer")}</b> ${escape(reply)}</p>`}<p class="reply dim">${escape(why)}</p></div>`,
         )
         .join("")}`
 }
@@ -609,7 +624,7 @@ ${
 <h2>Final Synthesized Deliverable</h2>
 ${
   verification && verification.status !== "skipped"
-    ? `<p class="dim"><span class="pill ${verification.status === "verified" || verification.status === "repaired" ? "pill-ok" : "pill-warn"}">POST-SYNTHESIS ${escape(verification.status.toUpperCase())}</span> Audited by ${verification.reviewers} panelist(s) (${verification.approvals} immediate approval(s))${swarm ? ` · Swarm pre-scan: ${swarm.shardCount} shards, ${swarm.candidateCount} candidate(s)` : ""}.</p>`
+    ? `<p class="dim"><span class="pill ${(verification.status === "verified" || (verification.status === "repaired" && verification.finalReview?.approvals === verification.reviewers)) && !result.humanEscalations.length && !result.artifacts?.checks.some(c => !c.passed) ? "pill-ok" : "pill-warn"}">POST-SYNTHESIS ${escape(verification.status.toUpperCase())}</span> Audited by ${verification.reviewers} panelist(s) (${verification.approvals} initial approval(s)) ${verification.finalReview ? `Final approvals: ${verification.finalReview.approvals}/${verification.finalReview.reviewers}.` : ""} ${escape((verification.reasons ?? []).join(" "))}${swarm ? ` · Swarm pre-scan: ${swarm.shardCount} shards, ${swarm.candidateCount} candidate(s)` : ""}.</p>`
     : swarm
       ? `<p class="dim"><span class="pill pill-ok">SWARM PRE-SCAN</span> ${swarm.shardCount} semantic shards · ${swarm.candidateCount} candidate(s).</p>`
       : ""
