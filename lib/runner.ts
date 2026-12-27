@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {limitKind, resetTime} from "./availability.ts";
 import * as briefs from "./briefs.ts";
+import {brokerMode} from "./gateway-client.ts";
 import {
   assertHarnessWalls,
   cleanupStageHarness,
@@ -251,7 +252,7 @@ export const createCliTools = ({
     schema: Schema,
     thread?: string,
   ): Promise<Submission<A>> => {
-    if (run.stageDir) {
+    if (run.stageDir && !brokerMode()) {
       brief = withVerificationProbeBrief(brief, run.stageDir, probePathFor(run.stageDir, state.aliasSeed, step));
     }
     const binding = stepBinding(seat, brief, schema, thread);
@@ -327,7 +328,7 @@ export const createCliTools = ({
     flaw: (value: A) => string | null = () => null,
     thread?: string,
   ): Promise<Submission<A>> => {
-    if (run.stageDir) {
+    if (run.stageDir && !brokerMode()) {
       brief = withVerificationProbeBrief(brief, run.stageDir, probePathFor(run.stageDir, state.aliasSeed, step));
     }
     const binding = stepBinding(seat, brief, schema, thread);

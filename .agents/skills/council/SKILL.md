@@ -9,7 +9,7 @@ You set the task, choose the right mode, and start the run. You do not answer th
 
 ## Instant Help (`$council help`)
 
-If the user typed `$council help`, `/council help`, or asked *"what can council do?"* / *"show council options"*, **do NOT start a run**. Immediately run `node bin/council.ts help` and present a crisp, readable cheat sheet of the two modes (`council` vs `tribunal`), built-in presets & assignable role keys, AI/Judge assignment, model routing and recovery (`retries`, `cancel-retry`, `scheduler status`, `scheduler test`, `notifications`, `--no-auto-resume`, `router`, `calibrate`, `--require-all`, `plan`, `--routing`, `--difficulty`, `--risk`, `--responsibility`), key flags (`--shard`, `--failover`, `--quick`, `--web`), rotation policies (`--rotation`, `--reviewers`, `--holdout`, `--judge-order`, `--rotation-index`), offline grading, synthetic pilot seed packs, holdout A/B comparisons & pinned-evaluator worktree evolution checks (`grade --checklist`, `seed-evals`, `compare --repeats`, `evolve-check`), benchmark previews (`benchmark --methods solo,bo3,council,tribunal --dry-run`) and exported `deliverables/` files, then ask if they want to launch a run.
+If the user typed `$council help`, `/council help`, or asked *"what can council do?"* / *"show council options"*, **do NOT start a run**. Immediately run `node bin/council.ts help` and present a crisp, readable cheat sheet of the two modes (`council` vs `tribunal`), built-in presets & assignable role keys, AI/Judge assignment, model routing and recovery (`retries`, `cancel-retry`, `scheduler status`, `scheduler test`, `notifications`, `--no-auto-resume`, `router`, `calibrate`, `--require-all`, `plan`, `--routing`, `--difficulty`, `--risk`, `--responsibility`), gateway checks (`gateway-check`, `gateway-connect`, `usage`, `verify-archive`), key flags (`--shard`, `--failover`, `--quick`, `--web`), rotation policies (`--rotation`, `--reviewers`, `--holdout`, `--judge-order`, `--rotation-index`), offline grading, synthetic pilot seed packs, holdout A/B comparisons & pinned-evaluator worktree evolution checks (`grade --checklist`, `seed-evals`, `compare --repeats`, `evolve-check`), benchmark previews (`benchmark --methods solo,bo3,council,tribunal --dry-run`) and exported `deliverables/` files, then ask if they want to launch a run.
 
 ## Role rotation and benchmark independence
 
@@ -20,6 +20,8 @@ If the user typed `$council help`, `/council help`, or asked *"what can council 
 - For registered studies, preview every assignment and freeze the approved two-arm plan with `node bin/council.ts register-study <plan> <registration>`. Preserve the private registration and repeat index. Use `node bin/council.ts study-status <registration>` to include unresolved or missing attempts. Use `grade-roles` only after the independent answer grades are frozen.
 - Use `$council usage <dir>` to inspect the execution ledger. Preserve unknown charges. A turn, an estimated context and an actual provider request are distinct.
 - Protected runs require a trusted `risk.json` and an operator-configured `COUNCIL_GATEWAY` with hard limits, restricted workers and independent receipts. See `OPERATIONS.md` in the checkout. Never lower the risk or disable the controls to get past a refusal. Previews and local tests work offline.
+- For `$council gateway-check`, skip the picker and run `node bin/council.ts gateway-check`. Report the approved profiles, ledger status and remaining validation. This check spends no provider quota. For `$council verify-archive <dir>`, run `node bin/council.ts verify-archive <dir>`. Verify against the approved broker before relying on signed evidence.
+- Use `node bin/council.ts gateway-connect` only for explicit operator enrollment with a provisioned client and approved limits. Never request API keys in chat, invent prices, change limits, or run a paid probe without authorization. See `GATEWAY.md`. The built-in gateway uses separate direct API accounts and staged text only. Omit web and tool access and use reviewed sources. Stop if source coverage is inadequate or receipts are unresolved.
 - `$council grade` creates an answer-only review template. Keep keys, labels, methods, provider names and costs away from model workers. Use `--review`, `--second-review` and `--rubric` together for registered trials. Disagreement requires a third independent `--adjudication`. Keep all initial judgments.
 - For `$council compare`, pass the requested directories and contender IDs. Only a complete, registered private study can support `SHIP`. Use `--study` with the original registration. Any recommendation needs human approval. Never execute unreviewed candidate code. `evolve-check` requires a reviewed candidate in an isolated environment and preserves the worktree.
 - `independent` is a no-discussion baseline with a separate blind selector. Panel approval or a successful artifact check never establishes professional correctness or permission to act.
@@ -73,7 +75,7 @@ If the user invoked `$council` / `/council` without explicitly specifying mode, 
    - `Quota failover` — `--failover` for configured backup accounts
    - `Require every reviewer` — `--require-all` (automatic on high risk or responsibility)
    - `Sharded Swarm Pre-Scan (for large contracts/workbooks/repos)` — `--shard`
-   - `Web search` — `--web`
+   - `Web search` — `--web` (unavailable with the text gateway)
    - `Quick early exit (Classic mode only)` — `--quick`
    - `Skip 4-axis rubric (Tribunal mode only)` — `--no-rubric`
 4. **Model Roster & Who Does What** *(ask only if the user hasn't mentioned models/assignments)*:
@@ -166,9 +168,9 @@ Useful flags:
 - `--failover` — Allow backup accounts at initial review or adjudication. High stakes require identical model and settings. Without coverage, high-stakes runs pause.
 - `--quick` — (Classic `council` mode) Opt-in early stop after Round 2 only when all 6 strict consensus floors pass.
 - `--no-rubric` / `--no-verify` — (Tribunal mode) Omit the 4-axis rubric or skip Phase 5 post-synthesis check on oversized budget runs.
-- `--web` — Allow web search when current external facts are required.
+- `--web` — Allow web search only on a path with authorized web access. The text gateway rejects this flag.
 
-Tell the user which mode, model tiers, effort levels and seats started, about how long it takes, and that they can watch the live threads in T3 Code. End your turn and wait for completion wakeup; its last lines tell you how to publish `result.html` via `html_preview` -> `html_render`.
+Report the mode, model tiers, effort levels and seats. Direct T3 runs have live threads. For gateway runs use the run log and receipts. Wait for the completion wakeup and follow its instructions to publish `result.html` via `html_preview` -> `html_render`.
 
 ## 3. Afterwards (Plan-Mode Approval Checkpoint)
 

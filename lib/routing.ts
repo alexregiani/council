@@ -1,3 +1,5 @@
+import {parseExposure} from "./exposure.ts";
+export {parseExposure} from "./exposure.ts";
 // Local policy. The T3 host can raise floors using its understanding of the task.
 // No extra provider call, no price guesses, and no model changes on an existing thread.
 import { existsSync, readFileSync } from "node:fs";
@@ -54,19 +56,6 @@ const complex = /\b(distributed systems?|architecture|architectural|root cause|c
 // Action, authority and exposure are distinct from the effort required to phrase the answer.
 const consequentialAction = /\b(?:wire|remit|transfer(?:ir)?|transfiere|transfiera|transfira|transfere|debit|deposit|payee|beneficiari[oa]|payroll|bank account|new recipient|ad spend|daily budget|lifetime budget|spending limit|start spending|presupuesto diario|orcamento diario|verba diaria|move (?:usd |eur )?[$€£]?\d+|spend (?:usd |eur )?[$€£]?\d+|(?:fire|dismiss|terminate|lay off|despedir|demitir) (?:all |our |the |an? )?(?:staff|employees?|workers?|personal|funcionarios?|empleados?)|eviction|immigration|medication|prescription|dosage|dose|diagnosis)\b/i;
 const destructive = /\b(?:delete|destroy|erase|purge|wipe|drop|remove|borrar|eliminar|apagar|excluir)\b[^\n.]{0,110}\b(?:only|all|backup|customer|database|data|ledger|datos|dados|registros|copia|respaldo|permanently)\b/i;
-
-export function parseExposure(raw: string) {
-  const p = JSON.parse(raw);
-  if (!p || !["none","draft","recommend","execute","unknown"].includes(p.authority) ||
-      !["none","external","unknown"].includes(p.recipient) || typeof p.reversible!=="boolean" ||
-      !(p.maxExposureMinor===null || (Number.isSafeInteger(p.maxExposureMinor) && p.maxExposureMinor>=0)) ||
-      !/^[A-Z]{3}$/.test(p.currency) || !Array.isArray(p.actions) ||
-      p.actions.some((s:unknown)=>typeof s!=="string" || !/^[a-z_-]+$/.test(s)) ||
-      ![p.language,p.jurisdiction].every(s=>typeof s==="string" && s.trim()))
-    throw new Error("Invalid risk.json. Use the documented exposure, scope and authority fields.");
-  return {authority:p.authority,recipient:p.recipient,reversible:p.reversible,maxExposureMinor:p.maxExposureMinor,
-    currency:p.currency, actions:p.actions as string[], language:p.language,jurisdiction:p.jurisdiction};
-}
 
 const routine = /\b(brainstorm\w*|summari[sz]e|rewrite|rephrase|proofread|typos?|format(ting)?|translate|headlines?|taglines?|names?|ideas|resumir|traducir|traduzir|reescribir|titulos?|ideias)\b/i;
 const normalize = (s: string) => s.normalize("NFD").replace(/\p{M}/gu, "").replaceAll("_", " ").toLowerCase();

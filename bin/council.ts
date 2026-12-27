@@ -34,9 +34,10 @@ import { parseAssignments, parseRoleSpec, PRESETS, type PresetGroup, resolvePres
 import { blackboardText, page, text, tribunalPage, tribunalText } from "../lib/report.ts";
 import { cleanupIsolatedStage, createCliTools, loadOrCreateState, prepareIsolatedStage, highStakes, requireAll, validateRoster, writeAtomic } from "../lib/runner.ts";
 import { routeModels, validateRouting, type Roster as SeatsConfig, type RoutingOptions } from "../lib/routing.ts";
-import { usage as readUsage } from "../lib/control.ts";
+import { connectBroker, loadConnection, preflightProfiles, usage as readUsage } from "../lib/control.ts";
 import { checkClaims,loadClaims } from "../lib/claims.ts";
-import { freezeArchive } from "../lib/archive.ts";
+import { completeArchive, attestArchive, verifyArchive } from "../lib/archive.ts";
+import { brokerMode, health } from "../lib/gateway-client.ts";
 import { checkT3 } from "../lib/t3.ts";
 import { compileRunTelemetry, exportRunTelemetryFiles, inferModelFamily, toCsv } from "../lib/telemetry.ts";
 import { allocate, enforceSeparation, type ScheduleOptions } from "../lib/rotation.ts";
@@ -104,6 +105,10 @@ MODES
                       -> selective rebuttal -> Proof-Over-Plurality Decoupled Arbiter -> verification, one repair and independent recheck.
 
 COMMANDS
+  council gateway-connect               Save the pinned gateway and explicit limits for T3 and scheduled retries
+  council gateway-check                 Check the pinned broker and budget ledger without a provider call
+  council verify-archive <run-dir>       Verify local evidence and any signed gateway archive seal
+  council attest-archive <run-dir>       Recover a lost seal from the original broker without model calls
   council usage <run-dir>                Inspect turn budgets, receipts and measured provider costs
   council register-study <plan> <file>   Freeze one contrast and case schedule before enrollment
   council study-status <file>            Show every scheduled repeat, including missing trials
@@ -130,14 +135,15 @@ COMMANDS
                                         -> exports graph-ready CSVs, benchmark.xlsx, and SVG chart benchmark.html
   council stats                         Aggregate all historical runs & benchmarks into cases/_metrics/ (.csv + .xlsx)
   council doctor                        Verify Node >=22.18, T3 Code connection, seats.json diversity, and tools
-  council self-improve [options]        Audit & evolve Council itself (snapshots code, excludes private cases, web on)
+  council self-improve [options]        Audit & evolve Council itself (snapshots code, excludes private cases, offline with text gateway)
   council presets                       Print built-in presets and assignable role keys as JSON
   council install-global                Install $council / /council globally + ~/.local/bin/council CLI
   council help  (or --help / -h)        Show this cheat sheet
 
 LIVE EXECUTION
   Consequential work and benchmarks require risk.json and a restricted COUNCIL_GATEWAY.
-  Set run and turn limits before dispatch. See OPERATIONS.md for limits, receipts and studies.
+  See GATEWAY.md for the text-only API broker, separate credentials and spending limits.
+  See OPERATIONS.md for receipts, risk declarations and studies.
   Independent drafts use separate authors and a blind selector. Only a human may authorize action.
 
 PRESETS & ASSIGNABLE ROLE KEYS  (--preset <id>  |  --assign <seatId>=<roleKey>)
@@ -262,7 +268,14 @@ const runDoctor = async (seatsFile?: string): Promise<void> => {
     checks.push({ check: "harness_wall", status: "fail", detail: (err as Error).message });
   }
 
-  checks.push({check:"protected_execution",status:"warn",detail: process.env.COUNCIL_GATEWAY
+  if(brokerMode()) {
+    try {
+      const broker=await health(process.env.COUNCIL_GATEWAY!);
+      checks.push({check:"protected_execution",status:"pass",detail:"Pinned gateway online with "+broker.profiles.length+" approved profiles. No provider calls."});
+    } catch(error) {
+      checks.push({check:"protected_execution",status:"fail",detail:(error as Error).message});
+    }
+  } else checks.push({check:"protected_execution",status:"warn",detail: process.env.COUNCIL_GATEWAY
     ? "Gateway configured. Check external permissions, budget and receipt reconciliation in a disposable trial."
     : "No COUNCIL_GATEWAY. Protected tasks and experiments cannot dispatch."});
   if(!process.env.COUNCIL_GATEWAY) try {
@@ -302,7 +315,8 @@ const installGlobal = (): void => {
 
   const patched = raw.replaceAll("node bin/council.ts", `node "${join(root, "bin", "council.ts")}"`)
     .replaceAll("--seats-file seats.grok.json",`--seats-file "${join(root,"seats.grok.json")}"`)
-    .replaceAll("`OPERATIONS.md`", "`"+join(root,"OPERATIONS.md")+"`");
+    .replaceAll("`OPERATIONS.md`", "`"+join(root,"OPERATIONS.md")+"`")
+    .replaceAll("`GATEWAY.md`", "`"+join(root,"GATEWAY.md")+"`");
 
   const targets = [
     join(home, ".agents", "skills", "council"),
@@ -577,6 +591,7 @@ const executeRun = async (run: Run): Promise<void> => {
     if(report) writeAtomic(join(dir,"assertions.json"),JSON.stringify(report,null,2));
     return report?.checks??[];
   };
+  preflightProfiles([...run.seats, ...(run.arbiter ? [run.arbiter] : []), ...(run.fallbacks ?? [])], run.web);
   const stageDir = prepareIsolatedStage(dir);
   const task = readFileSync(join(dir, "dossier", "case.md"), "utf8");
   const isolatedRun: Run = { ...run, stageDir };
@@ -606,7 +621,7 @@ const executeRun = async (run: Run): Promise<void> => {
       writeAtomic(join(dir, "result.md"), tribunalText(result));
       writeAtomic(join(dir, "answer.md"), `${result.answer.trim()}\n`);
       writeAtomic(join(dir, "result.html"), tribunalPage(result));
-      freezeArchive(dir);
+      await completeArchive(dir);
       console.log(
         `\n${deliver(
           title,
@@ -644,7 +659,7 @@ const executeRun = async (run: Run): Promise<void> => {
       writeAtomic(join(dir, "result.md"), text(result));
       writeAtomic(join(dir, "answer.md"), `${result.answer.trim()}\n`);
       writeAtomic(join(dir, "result.html"), page(result));
-      freezeArchive(dir);
+      await completeArchive(dir);
       console.log(
         `\n${deliver(
           title,
@@ -851,8 +866,15 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
   });
   const [command, name, secondPositional] = positionals;
   if (values.help || command === "help" || command === undefined) return showHelp();
+  if (["plan", "start", "resume", "retry-due", "benchmark", "calibrate", "self-improve", "doctor", "gateway-check",
+      "verify-archive", "attest-archive", "usage", "grade", "grade-roles", "study-status", "compare", "stats", "router", "evolve-check"].includes(command))
+    loadConnection(root);
   if (values["dry-run"] && (!["plan", "start", "self-improve", "benchmark"].includes(command) || values.resume)) {
     throw new Error("Use council plan <case> to preview model selection without launching provider threads.");
+  }
+  if (command === "gateway-connect") {
+    console.log(JSON.stringify(await connectBroker(root), null, 2));
+    return;
   }
   if (command === "notifications") {
     console.log(JSON.stringify(notifications(root), null, 2));
@@ -903,6 +925,17 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
     });
     console.log(JSON.stringify(report, null, 2));
     if (report.verdict === "REJECT") process.exitCode = 1;
+    return;
+  }
+  if (command==="gateway-check") {
+    if(!brokerMode()) throw new Error("Set COUNCIL_GATEWAY to the absolute client.json path.");
+    console.log(JSON.stringify(await health(process.env.COUNCIL_GATEWAY!),null,2));
+    return;
+  }
+  if(command==="attest-archive" || command==="verify-archive"){
+    if(!name)throw new Error("Specify a run or benchmark directory.");
+    if(command==="attest-archive")await attestArchive(resolve(name));
+    console.log(JSON.stringify({digest:verifyArchive(resolve(name))}));
     return;
   }
   if(command==="usage") {
@@ -1084,7 +1117,7 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
       seatsFile: values["seats-file"],
       noAutoResume: values["no-auto-resume"],
       focus: values.focus ?? "",
-      web: !values["no-web"],
+      web: !values["no-web"] && (!brokerMode() || values.web),
       failover: values.failover,
       shard: values.shard,
       dryRun: values["dry-run"],

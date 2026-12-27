@@ -1,5 +1,6 @@
 // Puts a question to an AI through T3 Code's own thread commands. Each AI keeps one thread for the
 // whole council, which anyone can open in T3 Code and read along.
+import { brokerMode, health } from "./gateway-client.ts";
 import { admit, type TurnContext } from "./control.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -191,6 +192,10 @@ export const ask = async <A>(
 
 /** Fails with T3 Code's own words when it is not running or does not know the project. */
 export const checkT3 = async (root: string): Promise<void> => {
+  if (brokerMode()) {
+    await health(process.env.COUNCIL_GATEWAY!);
+    return;
+  }
   if(process.env.COUNCIL_GATEWAY) return;
   await data(["thread", "list", "--project", root], "", 15_000);
 };

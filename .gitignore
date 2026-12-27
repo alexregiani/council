@@ -3,3 +3,13 @@ node_modules/
 cases/*
 !cases/.gitkeep
 .DS_Store
+
+# Council deployment credentials, local billing state and private enrollment data.
+.env
+.env.*
+*.key
+*.pem
+*.sqlite
+*.sqlite-*
+*.json.enrollment/
+gateway-deployment/

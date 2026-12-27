@@ -2,14 +2,15 @@
 
 Council runs a multi-provider review inside **T3 Code**. Reviewers work from a shared dossier, challenge each other's drafts and return a report with objections and checks. Use qualified human review before acting on legal, financial or other consequential recommendations.
 
-**Live use is restricted.** Consequential work, benchmarks, calibration and self-improvement require an isolated, metered gateway. A regular full-access T3 session does not supply that boundary. Start with local tests or a preview. Read [live execution and registered studies](./OPERATIONS.md) before enabling providers. Council cannot authorize a payment, contract, deployment or campaign. Read the [security and data handling policy](./SECURITY.md) before using any private materials.
+**Live use is restricted.** Consequential work, benchmarks, calibration and self-improvement require an isolated, metered gateway. The [included text gateway](./GATEWAY.md) must be provisioned separately. A regular full-access T3 session does not supply that boundary. Start with local tests or a preview. Read [live execution and registered studies](./OPERATIONS.md) before enabling providers. Council cannot authorize a payment, contract, deployment or campaign. Read the [security and data handling policy](./SECURITY.md) before using any private materials.
 
 ## Quick Start
 
 ### Prerequisites
 - **Node.js `>= 22.18`** (uses native TypeScript stripping)
 - **[T3 Code](https://github.com/pingdotgg/t3code)** installed and running (CLI at `~/.t3/bin/t3`, or set `T3CODE_CLI_PATH`)
-- At least **2 AI providers** signed in inside T3 Code (3+ from different model families recommended)
+- For direct T3 runs, at least **2 AI providers** signed in inside T3 Code (3+ from different model families recommended)
+- For the gateway, Node and OpenSSL on a trusted provisioning machine and separate API accounts for the approved model families
 - *(Optional)* macOS `textutil` for legacy `.doc` / `.rtf` / `.odt` files (`.docx`, `.xlsx`, `.xlsm`, `.xls`, `.ods`, `.pdf`, images, CSV, and code work cross-platform)
 
 ### Install & Configure
@@ -33,6 +34,12 @@ npm test
    ```
    Keep `cases/` private. Git ignores its contents. T3 agents may have access to other local files and connectors.
 
+## Protected runs from T3 Code
+
+Run `npm run test:gateway` for the offline integration suite. It uses temporary identities, loopback HTTPS and simulated vendor responses. Run `node bin/council-gateway.ts help` for the administrative commands.
+
+The [gateway guide](./GATEWAY.md) covers provisioning, model and rate approval, a paid synthetic check and evidence verification. Keep using `$council` in T3. The gateway sends staged text to the OpenAI, Anthropic, Google and xAI APIs using broker credentials. Provider subscriptions, T3 tools and web search are unavailable on this path. In T3, `$council gateway-check` checks the enrolled connection without spending provider quota.
+
 ## How Council chooses models
 
 In T3 Code, ask `$council plan: brainstorm names for an internal tool` for a preview. Or try `$council review this supplier agreement before signature`. The host AI assesses reasoning difficulty, harm from an error and responsibility for the outcome. It passes those assessments into the CLI. The CLI also works alone with local rules. Neither path needs a separate model call for routing.
@@ -47,7 +54,7 @@ council benchmark my-case --routing auto
 - **Auto** is the default for normal runs. Each axis takes `low`, `medium` or `high`. The highest level sets the initial tier. Calibration runs in shadow mode. Its results do not change the selected tier. A tribunal judge goes one tier higher, up to premium. Failover seats keep their base models. Model and effort stay fixed throughout each thread.
 - **Local rules** scan the case, filenames and extracted text. Sensitive domains, approval language, complex reasoning, sharding, at least 12 sources or 40,000 characters can force premium. Research, attachments, 4,000 characters or an ambiguous task normally require at least standard. Short routine tasks can use economy. Low assessments cannot erase sensitive signals. Keywords can miss context or overreact. Images are not visually classified by the CLI. Inspect the preview and flag high stakes explicitly when needed.
 - **Fixed** uses the original base models. Use `--routing fixed` for a controlled run. An explicit `--arbiter` pins that seat's base model. Benchmarks default to fixed unless you request auto or supply an assessment. Benchmark judges always use the base models. Resume uses the stored roster.
-- **Audit** the plan in `run.json`, `telemetry.json` or benchmark `routing.json`. Step CSVs and Excel include policy, assessments, tier and requested effort alongside the requested model. Prices and effective token charges are unknown. These are configurable relative tiers, with no claim of measured savings or quality parity. Compare fixed and auto on the same cases before trusting a cost advantage.
+- **Audit** the plan in `run.json`, `telemetry.json` or benchmark `routing.json`. Step CSVs and Excel include policy, assessments, tier and requested effort alongside the requested model. Direct T3 leaves billed usage unknown. The gateway reports provider token counts and calculates costs from the approved rate card. Reconcile against provider billing before citing savings. These are configurable relative tiers, with no claim of measured savings or quality parity. Compare fixed and auto on the same cases before trusting a cost advantage.
 
 ### Rotate specialists and arbiters
 
@@ -122,7 +129,7 @@ council scheduler remove
 - **Limits.** Up to three automatic attempts per checkpoint within 24 hours of the first pause, with each attempt reserved before starting provider work. A read-only T3 connection check times out after 15 seconds. While offline, Council checks again after 10 minutes, then 20, then every 40. These checks use no provider retries and stop at 36 consecutive failures or the original 24-hour deadline, whichever comes first. Jobs beyond that window need manual attention. Oversized contexts, billing problems and unrelated failures stay manual. Detection depends on the provider error text. The timer cannot revive a stopped host chat or a run killed before saving a pause.
 - **Control.** `--no-auto-resume` leaves a pause for manual attention. Cancelling a queued retry preserves completed work. `scheduler remove` stops the worker for this checkout and leaves the queue intact. An explicit manual resume can still retry and will use the remaining automatic budget unless you pass `--no-auto-resume`. Use `--run <stamp>` on resume, benchmark --resume or calibrate --resume to choose an exact checkpoint.
 - **Notifications.** Council emits local desktop notifications on pause, retry, completion, cancellation and exhaustion. Use `council notifications` or `$council notifications` in T3 to find the 50 most recent recovery events, including completed runs and report paths. Desktop delivery depends on notification permissions. A status of `submitted` only confirms the system command succeeded. Alerts use a run timestamp without client names or provider text. The durable history is in `notifications.jsonl` next to the report. The current `pause.json` includes the error and recovery command. On Linux, desktop alerts require a graphical session and notify-send. No email, chat or webhook credentials are needed.
-- **Operational requirements.** Keep T3 signed in and reachable by the worker. Use a trusted local checkout and Node installation. The launch agent runs that checkout's code as your account. Remove the agent before moving the checkout or replacing its Node installation. T3 threads must remain available for resumed conversations. If a run completes with reduced coverage, its report lists the missing reviewers and there is no outstanding pause.
+- **Operational requirements.** For direct runs, keep T3 signed in and reachable by the worker. For gateway runs, [enroll the controller](./GATEWAY.md#connect-the-controller) and keep the original broker available. An unresolved provider charge stops retries. Use a trusted local checkout and Node installation. The launch agent runs that checkout's code as your account. Remove the agent before moving the checkout or replacing its Node installation. Direct resumptions require the original T3 threads. If a run completes with reduced coverage, its report lists the missing reviewers and there is no outstanding pause.
 
 #### Check the background worker
 
@@ -241,7 +248,7 @@ Rejected and inconclusive worktrees are preserved. No candidate is merged or pro
 - **Separate judges.** To reserve an outside panel, set an optional `benchmarkJudges` array in a roster passed with `--seats-file`. Use unique IDs and fixed `name`, `instance`, `model` and `options` for each judge. Omit `tiers`. This replaces the default judging pool only for benchmarks and calibration. Calibration still requires at least two recognized judge families. For a three-family panel, a fourth provider used only for judging can supply an outside preference. Using it as the tribunal arbiter makes it a contributor.
 - **Family overlap.** The raw judge mean and sample SD are descriptive. Centered scores are a sensitivity check. Each cross-family mean excludes all known contributor families. Pairwise outside comparisons use a common pool for the pair. The outside leader uses one common pool across every entry. Absent independent coverage is reported as unavailable. A panel preference cannot demonstrate objective accuracy.
 - **Recovery.** The experiment manifest fixes the roster, criteria, code, input digests, draft identities and original start. Each cached filing is bound to its prompt, schema, papers and assignment. Resume checks completed filings before spending more quota. Changed or older unbound experiments need a new run. Preserve the original evidence.
-- **Telemetry** separates attempted turns, estimated context and observed provider charges. `council usage <directory>` shows per-turn receipts and coverage. Direct T3 leaves actual billed usage unknown. A script receipt records execution and cannot prove a conclusion.
+- **Telemetry** separates attempted turns, estimated context, reported provider usage and rate-card costs. `council usage <directory>` shows per-turn receipts and coverage. Direct T3 leaves actual billed usage unknown. A script receipt records execution and cannot prove a conclusion.
 - **History.** `council stats` writes `all-trials.json`, `all-trials.csv` and a Trials sheet covering recorded runs, benchmarks and calibrations. Inspect status, reason, provenance and inclusion before comparing results. Missing measurements stay blank. Legacy benchmark scores are excluded from version 2. Use JSON for lossless text. CSV exports protect formula-like text, and XLSX keeps strings typed.
 - **Privacy** requires protecting local reports, thread access, logs, workspaces and evidence. A local digest cannot detect coordinated rewriting by a full-access actor. Use an independent gateway ledger, retain evidence of drift and never commit private cases.
 

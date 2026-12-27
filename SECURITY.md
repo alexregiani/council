@@ -11,9 +11,13 @@ For a suspected exposure, stop dispatch and automatic recovery for the affected 
 ## Required operating boundary
 
 - Use a dedicated controller and a separate worker identity for each participant. Deny access to the controller's filesystem, agent configuration, credentials, scoring keys, other conversations and audit writer. Limit tool, file and network access to the assigned task. Treat direct full-access T3 sessions as unsuitable for confidential work.
-- Before any protected run, validate the isolation, spend enforcement, request attribution and separate audit storage described in [the gateway contract](./OPERATIONS.md#isolation-and-accounting-contract). Local permissions, hashes and write-once file creation can detect many edits. An administrator with write access can replace both data and local checks. Preserve a separately controlled, append-only copy of digests, events, enrollment and approvals.
+- Before any protected run, validate the isolation, spend enforcement, request attribution and separate audit storage described in [the deployment guide](./GATEWAY.md) or [the custom gateway contract](./OPERATIONS.md#isolation-and-accounting-contract). Local permissions, hashes and write-once file creation can detect many edits. An administrator with write access can replace both data and local checks. Preserve a separately controlled, append-only copy of digests, events, enrollment and approvals.
 - Review the installed CLI, skills, provider settings and gateway against the approved revision before use. Verify actual provider access and data handling settings. Exclude secrets and real customer material from development, CI, issue reports and public examples. Run candidate code only after independent review in a disposable environment without production access.
 - Keep output rendering and file opening separate from action authorization. Inspect attachments, URLs, code, spreadsheet formulas, instructions and proposed financial transactions before any use. Approval belongs to the designated human owner.
+
+### Gateway custody
+
+The controller has spending authority up to the approved limits. Keep its private key inaccessible to untrusted tools and participants. Run the broker with a separate OS identity, network policy, provider credentials and no controller mounts. Never put provider keys or the broker directory on a participant machine. Isolate the T3 host from private answer keys and the independent evidence store. Preserve and compare signed ledger heads outside the broker. A privileged owner can restore an earlier database or replace local evidence. A valid signature cannot establish factual accuracy or provider honesty.
 
 ## Retention and access
 

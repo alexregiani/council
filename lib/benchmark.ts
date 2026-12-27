@@ -9,8 +9,9 @@ import { dossierDirOf } from "./briefs.ts";
 import { hold } from "./council.ts";
 import { allowedTiers, type Observation, type Tier } from "./learning.ts";
 import { checkClaims,loadClaims } from "./claims.ts";
-import {freezeArchive,verifyArchive} from "./archive.ts";
-import { usage } from "./control.ts";
+import {completeArchive,verifyArchive} from "./archive.ts";
+import {brokerMode,clientSettings} from "./gateway-client.ts";
+import { preflightProfiles, usage } from "./control.ts";
 import { readStudy,reserveSlot } from "./study.ts";
 import { assertCoverage, buildDossier, dossierIdentity, fingerprint, readCase, sha256 } from "./intake.ts";
 import { parseAssignments, parseRoleSpec, resolvePresetId, resolveRoles } from "./presets.ts";
@@ -1380,7 +1381,8 @@ export const runBenchmarkSuite = async ({
   const protocol = readdirSync(import.meta.dirname).filter(p => p.endsWith(".ts")).sort()
     .map(p => [p, sha256(readFileSync(join(import.meta.dirname, p)))]);
   const protocolDigest = sha256(JSON.stringify([...protocol,sha256(readFileSync(join(import.meta.dirname,"../bin/council.ts")))]));
-  const assignmentHash=sha256(JSON.stringify([identity,splitHash,policy?.digest,protocolDigest,plan.settings,
+  const broker=brokerMode()?clientSettings(process.env.COUNCIL_GATEWAY!).identity:null;
+  const assignmentHash=sha256(JSON.stringify([identity,splitHash,policy?.digest,protocolDigest,broker,plan.settings,
     plan.contenders.seats,plan.contenders.arbiter,plan.judges,plan.allocation.index,plan.allocation.policy,
     plan.allocation.judgeOrder,effectiveArmOrder]));
   if (registration) {
@@ -1407,6 +1409,19 @@ export const runBenchmarkSuite = async ({
       armOrder: effectiveArmOrder,
       judges: plan.judges, outsideJudgeIds: outside.map(s => s.id),
       plannedJudgeFilings: plan.judges.length * (plan.allocation.judgeOrder === "paired" ? 2 : 1) } };
+  }
+  if (broker) {
+    const participants = [...plan.judges];
+    for (const { roster } of plan.panels) {
+      participants.push(...roster.seats, ...(roster.fallbacks ?? []));
+      if (roster.arbiter) participants.push(roster.arbiter);
+    }
+    if (methods.includes("independent")) {
+      participants.push(...plan.contenders.seats, plan.contenders.arbiter!);
+    } else if (methods.includes("solo") || methods.includes("bo3")) {
+      participants.push(...plan.contenders.seats.filter(s => !soloFilter || soloFilter.includes(s.id)));
+    }
+    preflightProfiles(participants, web);
   }
   if(registration) {
     const expected=registration.plan.cases.find(c=>c.dossier===identity.contentSha256)!;
@@ -1953,7 +1968,7 @@ export const runBenchmarkSuite = async ({
   exportBenchmarkFiles(benchDir, result, contenderRecords);
   lock.benchmarkHash = sha256(readFileSync(join(benchDir, "benchmark.json")));
   saveLock();
-  freezeArchive(benchDir);
+  await completeArchive(benchDir);
   return { benchDir, result };
 };
 
@@ -2067,7 +2082,7 @@ export const aggregateWorkspaceStats = (root: string) => {
               usageRows.push([id,kind,r.contender,r.id,r.step,r.instance,r.model,r.started,r.ended??null,r.status,u?.actualModel??null,
                 u?.revision??null,u?.requestIds.length??null,u?JSON.stringify(u.requestIds):null,u?.auditId??null,
                 u?.inputTokens??null,u?.cachedInputTokens??null,u?.outputTokens??null,u?.reasoningTokens??null,
-                u?.costMicroUsd??null,u?.rateCard??null,u?.billingBasis??null,r.optionsSha256,r.promptSha256]);
+                u?.costMicroUsd??null,u?.rateCard??null,u?.billingBasis??null,r.optionsSha256,r.promptSha256,u?.provider??null,u?.costBasis??null,u?.profileSha256??null,r.proof?.event.seq??null]);
             }
           }
           if (!existsSync(file)) {
@@ -2158,7 +2173,7 @@ export const aggregateWorkspaceStats = (root: string) => {
   add("Trials", "all-trials.csv", TRIAL_HEADERS, trials);
   add("Usage","usage.csv",["trial","kind","arm","dispatch_id","step","instance","requested_model","started_ms","ended_ms",
     "status","actual_model","revision","requests","request_ids","audit_id","input_tokens","cached_input_tokens","output_tokens",
-    "reasoning_tokens","cost_micro_usd","rate_card","billing_basis","options_sha256","prompt_sha256"],usageRows);
+    "reasoning_tokens","cost_micro_usd","rate_card","billing_basis","options_sha256","prompt_sha256","provider","cost_basis","profile_sha256","gateway_sequence"],usageRows);
   add("Billing","billing.csv",["trial","kind","turns","measured_turns","requests","tokens","cost_micro_usd","max_turns",
     "max_tokens","max_cost_micro_usd","deadline_ms"],billing);
   add("AllRuns", "all-runs.csv", ALL_RUNS_HEADERS, runRows);

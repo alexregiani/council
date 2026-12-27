@@ -15,6 +15,7 @@
     "node": ">=22.18"
   },
   "scripts": {
+    "test:gateway": "node --test test/gateway.test.ts",
     "typecheck": "tsc --noEmit",
     "test": "npm run typecheck && node --test \"test/*.test.ts\""
   },

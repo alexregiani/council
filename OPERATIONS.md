@@ -44,20 +44,25 @@ Check `coverage.json` against the original inputs before relying on any result. 
 
 ## Executing a protected run
 
-Direct T3 threads can have full tool access. Reserve that path for low-risk, nonconfidential advisory work. Protected work, benchmarks, calibration, self-improvement and named assertions require `COUNCIL_GATEWAY`. This checkout implements a client and receipt verifier. **A production isolation service is a separate deployment.** The synthetic gateway in the tests only demonstrates the interchange format. Never adapt its fabricated receipts for real calls.
+Direct T3 threads can have full tool access. Reserve that path for low-risk, nonconfidential advisory work. Protected work, benchmarks, calibration, self-improvement and named assertions require `COUNCIL_GATEWAY`. The [included text gateway](./GATEWAY.md) runs as a separate service. It sends a bounded text view to an approved API using the broker's own account. Use an isolated host, separate credentials and external custody of audit evidence. Tests use synthetic data and simulated billing.
 
-Use an operator-controlled absolute executable path. The following settings illustrate one spending envelope, in micro-US dollars and tokens. Choose limits from a signed-off budget and the actual provider rate card.
+After provisioning, set the absolute path to the controller's `client.json`. Use approved limits that cover the largest selected profile, including the judge. The following values illustrate a budget in micro-US dollars and tokens.
 
 ```sh
-export COUNCIL_GATEWAY=/opt/council/bin/isolated-worker
+export COUNCIL_GATEWAY=/private/council/controller/client.json
 export COUNCIL_MAX_TURNS=40 COUNCIL_MAX_WALL_SEC=3600
-export COUNCIL_MAX_COST_MICRO_USD=2000000 COUNCIL_TURN_MICRO_USD=100000
-export COUNCIL_MAX_TOKENS=400000 COUNCIL_TURN_TOKENS=30000
+export COUNCIL_MAX_COST_MICRO_USD=2000000 COUNCIL_TURN_MICRO_USD=200000
+export COUNCIL_MAX_TOKENS=1000000 COUNCIL_TURN_TOKENS=80000
+council gateway-check
 ```
 
 One dollar is 1,000,000 micro-USD. All four money and token limits must be positive integers for the gateway. The run covers the contenders, judges, failures, continuations and retries together. A dispatch reserves up to the smaller of the per-turn allowance and the remaining run allowance. Parallel reservations count against the same balance. The default ceiling is 100 turns for ordinary work or 300 for protected work. The default execution window is 86,400 seconds from the first admission. Restarts preserve that deadline and the original limits. The gateway must enforce deadlines and costs at the provider boundary, including its own retries. Use a separate account-wide cap across runs.
 
+For T3 and the scheduled worker, run `council gateway-connect` once after approval. It saves the controller path, pinned identity and six limits for this checkout. Keep study registrations and repeat indices separate. A lost upstream response or unverifiable bill blocks automatic retries. Use `council verify-archive <dir>` to check the manifest and signed evidence. See [monitoring and reconciliation](./GATEWAY.md#monitor-and-reconcile) for recovery.
+
 ### Isolation and accounting contract
+
+The built-in client uses mutually authenticated HTTPS and signed receipts. The following standard input and output contract applies only to **custom gateways** configured as an absolute executable path without a `.json` suffix. These integrations are trusted and must provide their own isolation, independent verification and reconciliation.
 
 The controller executes the gateway with no arguments and writes one JSON request on standard input. It accepts one JSON response on standard output. The examples abbreviate hashes, schemas and identifiers. In a real request `schema` is the complete schema for that step, `stage` is a controller path and `thread` is null for a fresh conversation. Reuse a thread only for the same authorized participant and context.
 
