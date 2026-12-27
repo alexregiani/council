@@ -189,9 +189,9 @@ export class TelemetryRecorder {
   }
 
   dispatch(step: string, seat: Seat, validation = false) {
-    return (operation: "start" | "send", continuation: boolean, message: string) => {
+    return (operation: "start" | "send", continuation: boolean, message: string, dispatchId?:string) => {
       const event: Dispatch = {
-        id: randomUUID(), invocation: this.data.invocation ?? 1, step, seatId: seat.id,
+        id: dispatchId ?? randomUUID(), invocation: this.data.invocation ?? 1, step, seatId: seat.id,
         providerInstance: seat.instance, requestedModel: seat.model, operation,
         reason: continuation ? "continuation" : validation ? "validation" : "initial",
         startedAtMs: Date.now(), endedAtMs: null, outcome: "pending",
@@ -239,7 +239,7 @@ export class TelemetryRecorder {
     const promptBytes =
       continuations.reduce((n, d) => n + d.promptBytes, 0) + Buffer.byteLength(entry.brief, "utf8") + (entry.retryBrief ? Buffer.byteLength(entry.retryBrief, "utf8") : 0);
     const paperChars = measureCitedPapersChars(entry.brief);
-    const referencedFilesChars = (entry.isNewThread ? this.dossierChars : 0) + paperChars;
+    const referencedFilesChars = (entry.isNewThread && !entry.step.startsWith("0-shard-") ? this.dossierChars : 0) + paperChars;
     const priorChars = entry.threadId && !entry.isNewThread ? (this.data.threadAccumulatedChars[entry.threadId] ?? 0) : 0;
 
     // Attempt 1 processes (priorChars + initialPromptChars + referencedFilesChars).
@@ -250,7 +250,10 @@ export class TelemetryRecorder {
     const attempt2Input =
       entry.attempts > 1 ? attempt1Input + firstOutChars + retryPromptChars : 0;
     // Hidden T3 context is unavailable. Include observed continuation prompts only.
-    const effectiveInputChars = attempt1Input + attempt2Input + continuationChars;
+    const sent = this.data.dispatches?.filter(d=>d.invocation===this.data.invocation && d.step===entry.step &&
+      d.seatId===entry.seat.id && d.startedAtMs>=entry.startedAtMs);
+    const noStart = entry.status==="failed" && (!sent?.length || /open in another .*client/i.test(entry.error??""));
+    const effectiveInputChars = noStart ? 0 : attempt1Input + attempt2Input + continuationChars;
 
     const totalOutputChars = firstOutChars + entry.outputChars;
     const totalOutputBytes = entry.outputBytes === undefined || (firstOutChars && entry.firstAttemptOutputBytes === undefined)
@@ -378,8 +381,6 @@ export const compileRunTelemetry = (
       evidenceKind:
         (r.verifyExecutions ?? 0) > 0
           ? ("deterministic_script" as EvidenceKind)
-          : (r.threadItemsDelta ?? 0) > 2
-            ? ("tool_trace" as EvidenceKind)
             : ("self_report" as EvidenceKind),
     };
   });
@@ -479,7 +480,7 @@ export const compileRunTelemetry = (
 
     let issuesRaised: number | null = null;
     let issuesAdopted: number | null = null;
-    let adoptionPrecisionPct: number | null = null;
+    let adoptionRatePct: number | null = null;
     let quotesVerified: number | null = null;
     let quoteVerifiedPct: number | null = null;
     let rubricIndependence: number | null = null;
@@ -497,7 +498,7 @@ export const compileRunTelemetry = (
       const verifiedQuotes = withQuotes.filter((iss) => iss.quoteVerified);
       issuesRaised = authored.length;
       issuesAdopted = adopted.length;
-      adoptionPrecisionPct = authored.length > 0 ? round2((adopted.length / authored.length) * 100) : null;
+      adoptionRatePct = authored.length > 0 ? round2((adopted.length / authored.length) * 100) : null;
       quotesVerified = verifiedQuotes.length;
       quoteVerifiedPct = withQuotes.length > 0 ? round2((verifiedQuotes.length / withQuotes.length) * 100) : null;
 
@@ -549,7 +550,7 @@ export const compileRunTelemetry = (
       isWinner,
       issuesRaised,
       issuesAdopted,
-      adoptionPrecisionPct,
+      adoptionRatePct,
       quotesVerified,
       quoteVerifiedPct,
       rubricIndependence,
@@ -851,7 +852,7 @@ export const seatToRow = (t: RunTelemetry, s: SeatTelemetrySummary): (string | n
   s.isWinner,
   s.issuesRaised,
   s.issuesAdopted,
-  s.adoptionPrecisionPct,
+  s.adoptionRatePct,
   s.quotesVerified,
   s.quoteVerifiedPct,
   s.rubricIndependence,

@@ -152,7 +152,7 @@ test("an author hears every criticism, without the scores, and has to deal with 
   });
   const paper = papers["3-improve-for-gpt"];
   assert.equal(paper.match(/^## P\d$/gm)!.length, 4);
-  assert.match(paper, /About: "Give it away" \(The answer does not say this\.\)/);
+  assert.match(paper, /About: "<excerpt letter="peer">\s+Give it away\s+<\/excerpt>" \(The answer does not say this\.\)/);
   assert.doesNotMatch(paper, /score|points|\b[79]0\b/i);
   const { exchanges } = result.confrontation.find(({ author }) => author === "gpt")!;
   assert.deepEqual(exchanges.map(({ criticism }) => criticism), ["right", "wrong", "wrong", "wrong"]);
@@ -183,7 +183,7 @@ test("an author is warned of the mistakes in the answers it may borrow from", as
 
 test("an author's doubts go to the critics, and not to the final judges", async () => {
   const { papers } = await convene(await open(), (_, key) => (key === "unsure" ? ["Whether churn holds."] : undefined));
-  assert.match(papers["2-rate-for-gpt"], /not sure of:\n\n- Whether churn holds\./);
+  assert.match(papers["2-rate-for-gpt"], /not sure of:\n\n- <note letter="peer">\s+Whether churn holds\.\s+<\/note>/);
   assert.doesNotMatch(papers["4-rate-for-gpt"], /Whether churn holds/);
 });
 

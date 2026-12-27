@@ -145,10 +145,12 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
   const firstDecision = decide(firstRound, run.criteria);
 
   // Opt-in --quick (ISS-08 Option B): exit after 2-rate ONLY when all 6 strict consensus floors pass.
+  const fullRound = (round:Round) => round.picks.length === run.seats.length &&
+    round.given.length === run.seats.length * (run.seats.length - 1);
   const canExitEarly =
     run.quick === true &&
-    agreed(firstRound) &&
-    !firstDecision.close &&
+    fullRound(firstRound) && agreed(firstRound) &&
+    !firstDecision.close && !firstDecision.sensitiveToBallot &&
     firstDecision.scores[firstDecision.order[0]] >= 85 &&
     firstRound.given.every((g) => g.scores[rightId] >= 8) &&
     firstRound.given.every((g) => g.problems.length === 0) &&
@@ -174,10 +176,10 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
     return rigor;
   };
 
-  if (canExitEarly) {
+  if (canExitEarly && !quantitative && !requireAll(run)) {
     const [winner] = firstDecision.order;
     const rigor = attachTraceAlerts(
-      auditCouncilRigor([...runner.allSeatsById.keys()], { first: firstRound, final: firstRound }, []),
+      auditCouncilRigor([...runner.allSeatsById.keys()], { first: firstRound, final: {given:[],picks:[]} }, []),
       [
         ...Object.entries(alone).map(([seat, a]) => ({
           round: "1-answer",
@@ -209,8 +211,8 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
         pickedBy: firstRound.picks.filter(({ rater, pick }) => pick === seat && rater !== seat).map(({ rater }) => rater),
         wrongFor: doubters(firstRound, seat, run.criteria),
       })),
-      agreed: { first: true, final: true },
-      rounds: { first: firstRound, final: firstRound },
+      agreed: { first: true, final: null },
+      rounds: { first: firstRound, final: {given:[],picks:[]} },
       confrontation: [],
       disputed: [],
       others: firstDecision.order.slice(1).map((seat) => ({ seat, answer: alone[seat].answer })),
@@ -252,7 +254,7 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
     exchanges: exchanges[author],
     unchanged: !(author in better),
   }));
-  const { order, scores, close, noWinner, conflictedVeto } = decide(finalRound, run.criteria);
+  const { order, scores, close, noWinner, conflictedVeto, tied, sensitiveToBallot } = decide(finalRound, run.criteria);
   const [winner] = order;
 
   const isTwoSeatTie = order.length === 2 && close;
@@ -267,14 +269,20 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
     // Skip winner-only 5-fix and present both tied final drafts neutrally.
     answer = `# Tied Answer 1\n\n${latest[order[0]].answer.trim()}\n\n---\n\n# Tied Answer 2\n\n${latest[order[1]].answer.trim()}`;
     unsure = [...new Set([...latest[order[0]].unsure, ...latest[order[1]].unsure])];
+  } else if (tied) {
+    answer = "Equally ranked drafts require a human decision.";
+    unsure = [answer];
+  } else if (sensitiveToBallot) {
+    answer=`# Draft under review\n\n${latest[sensitiveToBallot.alternative].answer.trim()}\n\n---\n\n# Alternative draft\n\n${latest[winner].answer.trim()}`;
+    unsure=["Removing the leading author's ratings changes the leader by at least five points. Human review required."];
   } else if (conflictedVeto) {
     const displacedLead = conflictedVeto.displaced[0];
-    answer = `# Higher-Scored Draft (Held on Uncorroborated Lone Veto)\n\n${latest[displacedLead].answer.trim()}\n\n---\n\n# Surviving Unvetoed Draft\n\n${latest[winner].answer.trim()}`;
+    answer = `# Draft under review\n\n${latest[displacedLead].answer.trim()}\n\n---\n\n# Alternative draft\n\n${latest[winner].answer.trim()}`;
     unsure = [
       ...new Set([
         ...latest[displacedLead].unsure,
         ...latest[winner].unsure,
-        "Conflicted unilateral veto: the top-ranked seat reached first place only via its own uncorroborated correctness veto against a higher-scoring rival. Human review required.",
+        "Conflicted unilateral veto: the top-ranked seat reached first place only via its own uncorroborated correctness veto against a rival. Human review required.",
       ]),
     ];
   } else {
@@ -371,9 +379,11 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
     title: run.title,
     answer,
     unsure,
-    winner: noWinner || isTwoSeatTie || strictHold || Boolean(conflictedVeto) ? null : winner,
+    ...(sensitiveToBallot?{sensitiveToBallot}:{}),
+    winner: noWinner || tied || strictHold || sensitiveToBallot || conflictedVeto || rigor.alerts.some(a=>a.code==="UNVERIFIED_ARITHMETIC")
+      ? null : winner,
     close,
-    ...(isTwoSeatTie ? { tied: true } : {}),
+    ...(tied ? { tied: true } : {}),
     ...(conflictedVeto ? { conflictedVeto } : {}),
     standings: order.map((seat) => ({
       seat,
@@ -382,11 +392,11 @@ export const hold = async (run: Run, tools: Tools): Promise<Result> => {
       pickedBy: finalRound.picks.filter(({ rater, pick }) => pick === seat && rater !== seat).map(({ rater }) => rater),
       wrongFor: doubters(finalRound, seat, run.criteria),
     })),
-    agreed: { first: agreed(firstRound), final: agreed(finalRound) },
+    agreed: { first: fullRound(firstRound) && agreed(firstRound), final: fullRound(finalRound) && agreed(finalRound) },
     rounds: { first: firstRound, final: finalRound },
     confrontation,
     disputed,
-    others: order.slice(noWinner ? 0 : 1).map((seat) => ({ seat, answer: latest[seat].answer })),
+    others: order.slice(noWinner || tied ? 0 : 1).map((seat) => ({ seat, answer: latest[seat].answer })),
     names: Object.fromEntries([...runner.allSeatsById.entries()].map(([id, s]) => [id, s.name])),
     criteria: run.criteria,
     absent: runner.absent,

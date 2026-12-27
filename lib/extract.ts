@@ -21,16 +21,18 @@ const IMAGES = [".png", ".jpg", ".jpeg", ".webp", ".gif"];
 export const extract = async (path: string): Promise<Extract> => {
   const type = extname(path).toLowerCase();
   const converted = (text: string, warnings: string[] = []): Extract => ({ text, plain: false, warnings });
+  const word = (bytes: Uint8Array) => {
+    const warnings: string[] = [];
+    return converted(docx(bytes, warnings),warnings);
+  };
   switch (type) {
     case ".docx":
-      return converted(docx(readFileSync(path)));
+      return word(readFileSync(path));
     case ".doc":
     case ".rtf":
     case ".odt":
       // macOS ships a converter for these.
-      return converted(
-        docx(execFileSync("textutil", ["-convert", "docx", "-stdout", path], { maxBuffer: 2 ** 28 })),
-      );
+      return word(execFileSync("textutil", ["-convert", "docx", "-stdout", path], { maxBuffer: 2 ** 28 }));
     case ".pdf":
       return pdf(path);
     case ".xlsx":
@@ -215,8 +217,12 @@ const numbering = (numberingXml: Element | undefined, stylesXml: Element | undef
   };
 };
 
-const docx = (file: Uint8Array): string => {
+const docx = (file: Uint8Array, warnings: string[]): string => {
   const files = unzipSync(file, { filter: ({ name }) => /^word\/[^/]+\.xml$/.test(name) });
+  for (const [part,bytes] of Object.entries(files)) {
+    if (/<(?:\w+:)?(?:drawing|object|pict|altChunk|oleObject|blip)\b/i.test(strFromU8(bytes)))
+      warnings.push(part + ": embedded exhibit or drawing requires an independently reviewed transcription.");
+  }
   const xml = (name: string): Element | undefined => {
     const data = files[`word/${name}.xml`];
     if (data === undefined) return undefined;

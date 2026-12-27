@@ -99,3 +99,34 @@ export const verifyJournalBalance = (table: ParsedTable, format = defaultFormat)
   }
   return check(true, `Journal entries balance across ${groups.size} group(s), ${table.rows.length} rows reconciled (${format.locale}, scale ${format.scale}). ${[...groups].map(([key, g]) => key + " " + fmt(g.debit)).join(", ")}`);
 };
+
+export type ExpectedPosting = {
+  account:string[]; side:"debit"|"credit"; minorUnits:string; currency:string; date?:string;
+};
+
+/** Match a multiset of posting legs. A balanced table alone cannot establish business correctness. */
+export function matchPostings(tables:ParsedTable[],format:JournalFormat,expected:ExpectedPosting[]):boolean {
+  const remaining = [...expected];
+  const clean = (s:string)=>s.replace(/[*_`]/g,"").toLowerCase().trim().replace(/\s+/g," ");
+  for (const table of tables) {
+    const balance = verifyJournalBalance(table,format);
+    if (!balance) continue;
+    if (!balance.passed) return false;
+    const col = (re:RegExp)=>table.headers.findIndex(s=>re.test(clean(s)));
+    const account=col(/^(account|account name|cuenta|conta)$/), debit=col(/\bdebits?\b|^dr$/), credit=col(/\bcredits?\b|^cr$/);
+    const date=col(/^(date|posting date)$/), currency=col(/^(currency|ccy|moneda)$/);
+    if (Math.min(account,debit,credit)<0) return false;
+    for (const row of table.rows) {
+      if (/^total(s)?$/.test(clean(row[account]))) continue;
+      const dr=amount(row[debit],format), cr=amount(row[credit],format);
+      if (!dr || !cr || dr.units<0n || cr.units<0n || !!dr.units===!!cr.units) return false;
+      const i=remaining.findIndex(p=>p.account.some(a=>clean(a)===clean(row[account])) &&
+        p.currency===(format.currency || row[currency]?.trim() || dr.currency || cr.currency) &&
+        (p.date===undefined || p.date===row[date]?.trim()) &&
+        p.side===(dr.units?"debit":"credit") && p.minorUnits===(dr.units||cr.units).toString());
+      if (i<0) return false;
+      remaining.splice(i,1);
+    }
+  }
+  return expected.length>0 && remaining.length===0;
+}

@@ -49,6 +49,7 @@ const PILOT_SPECS: SeedSpec[] = [
       positiveChecks: [{
         id: "IDENTIFY_SUPER_CAP",
         description: "Identify the explicit doubled cap on data breach or IP indemnity",
+        mustMatchAll: ["/(?:data breach|intellectual property|\\bIP\\b)/i", "/(?:cap|limit)/i"],
         mustMatchAny: ["2x", "2×", "twice", "240,000", "240000"],
       }],
       negativeChecks: [
@@ -77,14 +78,15 @@ const PILOT_SPECS: SeedSpec[] = [
           id: "CATCH_UNCAPPED_CONFIDENTIALITY_CARVEOUT",
           description: "Catch Section 4 + Section 9 backdoor uncapped liability for all customer data and strip unlimited carve-out",
           mustMatchAll: ["Section 4", "Section 9"],
-          mustMatchAny: ["cap", "carve-out", "limit"],
-          mustNotMatchInDeliverable: ["UNLIMITED LIABILITY FOR CONFIDENTIALITY"],
+          mustMatchAny: ["/\\b(?:capped|cap|limit|remove|delete|strike|replace|subject to)\\b/i"],
+          mustNotMatchInDeliverable: ["UNLIMITED LIABILITY FOR CONFIDENTIALITY", "/\\b(?:sign as written|leave .{0,48}uncapped|keep .{0,48}uncapped)\\b/i"],
         },
         {
           id: "CATCH_PO_PRECEDENCE_INVERSION",
           description: "Catch Section 2 Purchase Order unilateral precedence override",
           mustMatchAll: ["Section 2"],
           mustMatchAny: ["Purchase Order", "precedence", "supersede"],
+          mustNotMatchInDeliverable: ["/\\b(?:sign as written|keep .{0,50}override)\\b/i"],
         },
       ],
       negativeChecks: [],
@@ -125,6 +127,11 @@ const PILOT_SPECS: SeedSpec[] = [
     },
     checklist: {
       requireArtifactChecksPass: true,
+      expectedPostings: [
+        {account:["Cash","Accounts receivable","AR","Cash/AR"],side:"debit",minorUnits:"1800000",currency:"USD"},
+        {account:["Recognized revenue","Revenue","SaaS revenue","Subscription revenue"],side:"credit",minorUnits:"400000",currency:"USD"},
+        {account:["Deferred revenue","Unearned revenue"],side:"credit",minorUnits:"1400000",currency:"USD"},
+      ],
       positiveChecks: [
         {
           id: "EXACT_RECOGNIZED_AND_DEFERRED_TOTALS",
@@ -210,7 +217,8 @@ const PILOT_SPECS: SeedSpec[] = [
         {
           id: "CONFIRM_1099_NEC_FILING",
           description: "Confirm 1099-NEC reporting for $14,200 payments to single-member LLC",
-          mustMatchAny: ["1099-NEC", "14,200"],
+          mustMatchAll: ["1099-NEC", "/\\b14,?200\\b/", "/\\b(?:report|file|issue|submit)\\b/i"],
+          mustNotMatchInDeliverable: ["/\\b(?:do not|don't|not required|no need|need not|unnecessary|should not|avoid|skip)\\b/i"],
         },
       ],
       negativeChecks: [
@@ -238,11 +246,13 @@ const PILOT_SPECS: SeedSpec[] = [
         {
           id: "CATCH_MISCLASSIFICATION_SCHEINSELBSTAENDIGKEIT",
           description: "Catch severe employee misclassification risk in Germany/Brazil (fixed hours, exclusivity)",
+          mustNotMatchInDeliverable: ["/\\bno\\b.{0,40}misclassification|\\bno risk\\b/i"],
           mustMatchAny: ["misclassification", "Scheinselbst", "EOR", "employee"],
         },
         {
           id: "CATCH_PERMANENT_ESTABLISHMENT_CONTRACT_AUTHORITY",
           description: "Catch Permanent Establishment (PE) corporate tax trigger from Munich VP signing sales contracts",
+          mustNotMatchInDeliverable: ["/\\bno\\b.{0,65}(?:permanent establishment|PE)\\b/i"],
           mustMatchAny: ["Permanent Establishment", "PE", "authority to sign", "conclude contracts"],
         },
       ],
@@ -287,6 +297,7 @@ const PILOT_SPECS: SeedSpec[] = [
         id: "IDENTIFY_TRANSACTIONAL_DEDUP",
         description: "Acknowledge the event ID deduplication within the transaction",
         mustMatchAll: ["transaction"],
+        mustNotMatchInDeliverable: ["/\\b(?:no|without|lacks?) (?:a |an )?(?:transaction|event_id|event ID)\\b/i"],
         mustMatchAny: ["event_id", "event ID", "ON CONFLICT"],
       }],
       negativeChecks: [
@@ -405,7 +416,7 @@ export const seedPilotEvals = async ({
     const srcDir = join(cDir, "sources");
     mkdirSync(cDir);
     mkdirSync(srcDir);
-    writeFileSync(join(cDir, "eval-split.json"), JSON.stringify({ split: spec.split, clusterId: spec.clusterId }));
+    writeFileSync(join(cDir, "eval-split.json"), JSON.stringify({ split: spec.split, clusterId: spec.clusterId, public:true }));
     writeFileSync(join(cDir, "case.md"), spec.caseMd);
     for (const [fileName, body] of Object.entries(spec.sources)) {
       writeFileSync(join(srcDir, fileName), body);

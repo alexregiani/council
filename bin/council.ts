@@ -14,6 +14,8 @@ import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, 
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import {studyStatus} from "../lib/study-status.ts";
+import { registerStudy } from "../lib/study.ts";
 import { scheduler } from "../lib/scheduler.ts";
 import { requestProbe, setPower, workerStatus } from "../lib/worker.ts";
 import { cancelRetry, notifications, retryDue, retryList, withRecovery } from "../lib/recovery.ts";
@@ -26,16 +28,19 @@ import { runPinnedWorktreeEvolutionCheck } from "../lib/evolve.ts";
 import { seedPilotEvals } from "../lib/seed-evals.ts";
 import { deliver, failed } from "../lib/briefs.ts";
 import { hold } from "../lib/council.ts";
-import { assertHarnessWalls, resolveSandboxDir } from "../lib/harness.ts";
+import { assertHarnessWalls, inspectSandbox, sandboxPath, resolveSandboxDir } from "../lib/harness.ts";
 import { assertCoverage, buildDossier, dossierIdentity, fingerprint, readCase, sha256 } from "../lib/intake.ts";
 import { parseAssignments, parseRoleSpec, PRESETS, type PresetGroup, resolvePresetId, resolveRoles } from "../lib/presets.ts";
 import { blackboardText, page, text, tribunalPage, tribunalText } from "../lib/report.ts";
-import { cleanupIsolatedStage, createCliTools, loadOrCreateState, prepareIsolatedStage, requireAll, validateRoster, writeAtomic } from "../lib/runner.ts";
+import { cleanupIsolatedStage, createCliTools, loadOrCreateState, prepareIsolatedStage, highStakes, requireAll, validateRoster, writeAtomic } from "../lib/runner.ts";
 import { routeModels, validateRouting, type Roster as SeatsConfig, type RoutingOptions } from "../lib/routing.ts";
+import { usage as readUsage } from "../lib/control.ts";
+import { checkClaims,loadClaims } from "../lib/claims.ts";
+import { freezeArchive } from "../lib/archive.ts";
 import { checkT3 } from "../lib/t3.ts";
 import { compileRunTelemetry, exportRunTelemetryFiles, inferModelFamily, toCsv } from "../lib/telemetry.ts";
 import { allocate, enforceSeparation, type ScheduleOptions } from "../lib/rotation.ts";
-import { gradeTrial, shadowRoles } from "../lib/outcomes.ts";
+import { gradeRoles, gradeTrial, shadowRoles } from "../lib/outcomes.ts";
 import { recordTrial } from "../lib/trials.ts";
 import { holdTribunal, reconcileVerification } from "../lib/tribunal.ts";
 import type { Mode, Run, Seat } from "../lib/types.ts";
@@ -99,9 +104,14 @@ MODES
                       -> selective rebuttal -> Proof-Over-Plurality Decoupled Arbiter -> verification, one repair and independent recheck.
 
 COMMANDS
-  council evolve-check <worktree>       Test a fresh candidate using the current checkout as evaluator. SHIP needs human review
+  council usage <run-dir>                Inspect turn budgets, receipts and measured provider costs
+  council register-study <plan> <file>   Freeze one contrast and case schedule before enrollment
+  council study-status <file>            Show every scheduled repeat, including missing trials
+  council compare <dir> <dir> --study <file>  Apply registered safety, uncertainty and resource gates
+  council evolve-check <worktree>        Evaluate a reviewed candidate in a disposable environment. Worktree preserved
   council compare <base> <cand>         Offline holdout A/B ratchet (SHIP/REJECT/INCONCLUSIVE, --repeats k for pass^k)
   council seed-evals --keys-dir <dir>   Generate 12-case 4-track synthetic pilot suite + external sealed checklists
+  council grade-roles <case> --run <stamp>  Review process evidence after freezing expert grades
   council grade <case> --run <stamp>    Offline review template. Add --checklist <file>, --review <file>, or --key <file>
   council plan <case> [options]         Preview model tiers, effort and reasons locally without calling providers
   council start <case> [options]        Build locked dossier (.docx/.xlsx/.pdf/code/images) & run all rounds
@@ -124,6 +134,11 @@ COMMANDS
   council presets                       Print built-in presets and assignable role keys as JSON
   council install-global                Install $council / /council globally + ~/.local/bin/council CLI
   council help  (or --help / -h)        Show this cheat sheet
+
+LIVE EXECUTION
+  Consequential work and benchmarks require risk.json and a restricted COUNCIL_GATEWAY.
+  Set run and turn limits before dispatch. See OPERATIONS.md for limits, receipts and studies.
+  Independent drafts use separate authors and a blind selector. Only a human may authorize action.
 
 PRESETS & ASSIGNABLE ROLE KEYS  (--preset <id>  |  --assign <seatId>=<roleKey>)
 ${presetSections}
@@ -154,21 +169,23 @@ KEY OPTIONS
   --web / --no-web                      Enable web search (off by default on start; on by default on self-improve)
   --quick                               (Classic) Exit after Round 2 only when all 6 strict consensus floors pass
   --no-rubric / --no-verify             (Tribunal) Omit 4-axis rubric or skip Phase 5 post-synthesis verification
-  --methods solo,bo3,council,tribunal   (Benchmark) Contenders to compare head-to-head (bo3 = 3 drafts + 1 selection)
+  --methods solo,bo3,independent,council,tribunal   (Benchmark) Contenders to compare head-to-head (bo3 = 3 drafts + 1 selection)
   --solo <seatId[,seatId]>              (Benchmark) Limit Solo / Best-of-3 arms to specific seat IDs (default: all primary seats)
   --arm-order shuffled|fixed            (Benchmark) Randomize execution order across arms (default: shuffled on multi-method)
+  --second-review <file> --rubric <file>  Add to --review for paired blind grading
+  --adjudication <file>                  Independent third review when the first two disagree
   --checklist <manifest.json>           (Grade) Programmatic planted-defect, false-alarm & missing-fact escalation grader
   --repeats <k>                         (Compare/Evolve) Require all k repeats per dossier to pass (pass^k consistency)
   --contender <id>                      (Compare/Evolve) Contender ID to compare across graded suites (or --base-contender / --cand-contender)
   --baseline <dir> --keys-dir <dir>     (Evolve/Seed) Frozen graded baseline suite and strictly external answer-keys folder
-  --keep-on-reject                      (Evolve) Preserve even clean linked worktrees on REJECT
+  --keep-on-reject                      (Evolve) Compatibility flag. Rejected worktrees are preserved
   --skip-unit-tests                     (Evolve) Diagnostic only. Disables SHIP
   --resume                              Continue an unfinished benchmark or calibration from its checkpoints
 
 HOW TO READ RESULTS
   pending_review                        Resolve objections, missing checks and decision cards before relying on a draft
   No winner / unavailable               Judges may tie or abstain. A preference is not a correctness guarantee
-  benchmarkJudges in seats.json         Optional separate fixed judges. Shared families are excluded from outside results\n  coverage.json                         Review extraction warnings. Incomplete experiments and high-risk inputs stop
+  benchmarkJudges in seats.json         Optional separate fixed judges. Shared families are excluded from outside results\n  coverage.json                         Review extraction warnings. Incomplete inputs stop before dispatch
   Journal format: de-DE EUR 2           Example case.md line for required financial tables (default en-US, 2 decimals)
   Shadow calibration                    Collects evidence without changing live model choices
 
@@ -234,17 +251,21 @@ const runDoctor = async (seatsFile?: string): Promise<void> => {
   }
 
   try {
-    const sandboxDir = resolveSandboxDir(root);
+    const sandboxDir = sandboxPath(root);
+    if (existsSync(sandboxDir)) inspectSandbox(sandboxDir);
     checks.push({
       check: "harness_wall",
       status: "pass",
-      detail: `Isolated read-only T3 sandbox active outside repo (${sandboxDir}, mode 0555, zero cases/ exposure)`,
+      detail: `T3 workspace ${sandboxDir} (${existsSync(sandboxDir) ? "read-only" : "not initialized"}). OS and tool isolation require a separate enforcement layer.`,
     });
   } catch (err) {
     checks.push({ check: "harness_wall", status: "fail", detail: (err as Error).message });
   }
 
-  try {
+  checks.push({check:"protected_execution",status:"warn",detail: process.env.COUNCIL_GATEWAY
+    ? "Gateway configured. Check external permissions, budget and receipt reconciliation in a disposable trial."
+    : "No COUNCIL_GATEWAY. Protected tasks and experiments cannot dispatch."});
+  if(!process.env.COUNCIL_GATEWAY) try {
     await checkT3(root);
     checks.push({ check: "t3_connection", status: "pass", detail: `T3 Code reachable and project registered (${root})` });
   } catch (err) {
@@ -279,7 +300,9 @@ const installGlobal = (): void => {
   mkdirSync(localClaudeSkillDir, { recursive: true });
   writeFileSync(join(localClaudeSkillDir, "SKILL.md"), raw);
 
-  const patched = raw.replaceAll("node bin/council.ts", `node "${join(root, "bin", "council.ts")}"`);
+  const patched = raw.replaceAll("node bin/council.ts", `node "${join(root, "bin", "council.ts")}"`)
+    .replaceAll("--seats-file seats.grok.json",`--seats-file "${join(root,"seats.grok.json")}"`)
+    .replaceAll("`OPERATIONS.md`", "`"+join(root,"OPERATIONS.md")+"`");
 
   const targets = [
     join(home, ".agents", "skills", "council"),
@@ -338,6 +361,7 @@ type StartOpts = {
   quick: boolean;
   noRubric: boolean;
   verifyStaged?: string[];
+  inputDir?: string;
 };
 
 const resolveArbiterOverride = (selector: string | undefined, config: SeatsConfig): Seat | undefined => {
@@ -361,7 +385,7 @@ const resolveArbiterOverride = (selector: string | undefined, config: SeatsConfi
 
 const start = async (name: string, opts: StartOpts): Promise<void> => {
   const caseDir = join(root, "cases", name);
-  const file = join(caseDir, "case.md");
+  const file = join(opts.inputDir ?? caseDir, "case.md");
   if (!existsSync(file)) throw new Error(`Write ${file} first. It holds the task.`);
   const parsed = readCase(readFileSync(file, "utf8"));
   const { title, criteria } = parsed;
@@ -393,21 +417,21 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   const dir = join(caseDir, "runs", stamp);
   const prepare = async (folder: string) => {
     const dossier = join(folder, "dossier");
-    const built = await buildDossier(caseDir, dossier);
+    const built = await buildDossier(opts.inputDir ?? caseDir, dossier);
     const tribunal = mode === "tribunal";
     const route = (roster: SeatsConfig) => routeModels({
       seats: roster.seats,
       arbiter: tribunal ? roster.arbiter : undefined,
       fallbacks: opts.failover ? config.fallbacks : undefined,
     }, dossier, opts.routing, {
-      root, settings: { judge: config.arbiter, benchmarkJudges: config.benchmarkJudges, customRoles, assignments, pinRoles, perspective, quick: opts.quick, noVerify: opts.noVerify, noRubric: opts.noRubric },
+      root, excludeContext:dossierIdentity(dossier).contentSha256, settings: { judge: config.arbiter, benchmarkJudges: config.benchmarkJudges, customRoles, assignments, pinRoles, perspective, quick: opts.quick, noVerify: opts.noVerify, noRubric: opts.noRubric },
       tribunal: mode === "tribunal", preset, shard, web: opts.web, instructions: [perspective, ...opts.roles, ...opts.assigns].join("\n"),
     });
     const fullRouted = route(config);
     const base = fullRouted.decision;
     const high = base.risk === "high" || base.responsibility === "high";
-    if (!opts.preview && high) assertCoverage(dossier);
-    if (!opts.preview && base.requiresClassification) throw new Error("Ambiguous commitment. Supply a human assessment with --risk low|medium|high.");
+    if (!opts.preview) assertCoverage(dossier);
+    if (!opts.preview && base.requiresClassification) throw new Error("Ambiguous commitment. Supply a human assessment with --risk low|medium|high. Resolve unknown authority, recipient or exposure in risk.json.");
     const draw = allocate(config, opts.schedule ?? {}, {
       root, trial: name + "/" + stamp, preview: opts.preview, tribunal, protectedTask: high,
       domain: preset ?? "custom", stratum: [base.risk, base.responsibility, base.target, customRoles],
@@ -417,6 +441,8 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
     const { allocation } = draw;
     routed.decision.allocation = allocation;
     enforceSeparation(allocation, routed.seats, routed.arbiter);
+    if (high && tribunal && !allocation.separateArbiter)
+      throw new Error("Consequential work requires a separate arbiter family.");
     if (allocation.policy === "strict" && (opts.noVerify || opts.quick))
       throw new Error("Strict runs require full verification and deliberation.");
     const roles = resolveRoles(routed.seats, { preset, customRoles, assignments,
@@ -459,6 +485,8 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
     id: `${name}/${stamp}`,
     routing: decision,
     dossierIdentity: dossierIdentity(join(dir, "dossier")),
+    coverageHash:sha256(readFileSync(join(dir,"coverage.json"))),
+    claimPolicy:loadClaims(join(dir,"dossier"))?.digest,
     requireAll: opts.requireAll,
     title,
     root,
@@ -517,7 +545,7 @@ const resume = async (name: string, selected?: string, automatic = false, disabl
   const manifest = readFileSync(join(runs, last, "run.json"), "utf8");
   const run = JSON.parse(manifest) as Run;
   const seal = join(runs, last, "steps", "roster.sha256");
-  if (existsSync(seal) ? sha256(manifest) !== readFileSync(seal, "utf8") : run.routing?.allocation)
+  if (!existsSync(seal) || sha256(manifest) !== readFileSync(seal, "utf8") || !run.dossierIdentity || !run.coverageHash)
     throw new Error("Run settings or role assignments changed. Restore the original run or start a new one.");
   validateRoster({ seats: run.seats, arbiter: run.arbiter, fallbacks: run.fallbacks });
   if (run.dir !== join(runs, last) || run.id !== name + "/" + last || run.root !== root) throw new Error("Checkpoint identity mismatch.");
@@ -540,7 +568,15 @@ const executeRun = async (run: Run): Promise<void> => {
   const dossier = join(dir, "dossier");
   if (run.dossierIdentity && JSON.stringify(run.dossierIdentity) !== JSON.stringify(dossierIdentity(dossier)))
     throw new Error("Run dossier or index changed. Start a new run.");
-  if (run.routing?.risk === "high" || run.routing?.responsibility === "high") assertCoverage(dossier);
+  assertCoverage(dossier);
+  const policy=loadClaims(dossier);
+  if(policy?.digest!==run.claimPolicy || run.coverageHash!==sha256(readFileSync(join(dir,"coverage.json"))))
+    throw new Error("Coverage or assertion policy changed. Start a new run.");
+  const assertions=(answer:string)=>{
+    const report=checkClaims(policy,answer);
+    if(report) writeAtomic(join(dir,"assertions.json"),JSON.stringify(report,null,2));
+    return report?.checks??[];
+  };
   const stageDir = prepareIsolatedStage(dir);
   const task = readFileSync(join(dir, "dossier", "case.md"), "utf8");
   const isolatedRun: Run = { ...run, stageDir };
@@ -556,11 +592,11 @@ const executeRun = async (run: Run): Promise<void> => {
       if (result.absent.length) console.warn("Review coverage changed: " + result.absent.map(a => a.seat + " — " + a.reason).join(" | "));
       result.telemetry = telemetry;
       const verifiedArtifacts = exportVerifiedArtifacts(dir, title, result.answer, task);
-      verifiedArtifacts.checks.push({
+      verifiedArtifacts.checks.push(...assertions(result.answer), {
         kind: "harness_wall",
         target: sandboxDir,
         passed: true,
-        detail: `Isolated T3 sandbox (${sandboxDir}, 0555) and read-only staged dossier/papers remained intact.`,
+        detail: `Checked workspace (${sandboxDir}, 0555) and staged inputs for changes.`,
       });
       result.artifacts = exportRunTelemetryFiles(dir, telemetry, verifiedArtifacts);
       reconcileVerification(result);
@@ -570,6 +606,7 @@ const executeRun = async (run: Run): Promise<void> => {
       writeAtomic(join(dir, "result.md"), tribunalText(result));
       writeAtomic(join(dir, "answer.md"), `${result.answer.trim()}\n`);
       writeAtomic(join(dir, "result.html"), tribunalPage(result));
+      freezeArchive(dir);
       console.log(
         `\n${deliver(
           title,
@@ -582,12 +619,17 @@ const executeRun = async (run: Run): Promise<void> => {
       const result = await hold(isolatedRun, tools);
       assertHarnessWalls({ root, runDir: dir, stageDir, contextId: run.contextId, expectedIdentity: run.dossierIdentity });
       const artifacts = exportVerifiedArtifacts(dir, title, result.answer, task);
-      artifacts.checks.push({
+      artifacts.checks.push(...assertions(result.answer), {
         kind: "harness_wall",
         target: sandboxDir,
         passed: true,
-        detail: `Isolated T3 sandbox (${sandboxDir}, 0555) and read-only staged dossier/papers remained intact.`,
+        detail: `Checked workspace (${sandboxDir}, 0555) and staged inputs for changes.`,
       });
+      if(highStakes(run)) {
+        result.winner=null;
+        result.unsure.push("Consequential action requires independent evidence and human authorization.");
+        console.warn("Human review required. No action authorized.");
+      }
       if (artifacts.checks.some(c => !c.passed)) {
         result.winner = null;
         result.tied = false;
@@ -602,6 +644,7 @@ const executeRun = async (run: Run): Promise<void> => {
       writeAtomic(join(dir, "result.md"), text(result));
       writeAtomic(join(dir, "answer.md"), `${result.answer.trim()}\n`);
       writeAtomic(join(dir, "result.html"), page(result));
+      freezeArchive(dir);
       console.log(
         `\n${deliver(
           title,
@@ -635,6 +678,7 @@ const SELF_AUDIT_MAPPINGS: { src: string; dest: string }[] = [
  * and run a `self-improve` Adversarial Tribunal with web research enabled by default.
  */
 const selfImprove = async ({
+  seatsFile,
   noAutoResume,
   focus = "",
   web = true,
@@ -645,6 +689,7 @@ const selfImprove = async ({
 }: {
   noAutoResume?: boolean;
   focus?: string;
+  seatsFile?: string;
   web?: boolean;
   failover?: boolean;
   shard?: boolean;
@@ -652,10 +697,23 @@ const selfImprove = async ({
   noRubric?: boolean;
 }): Promise<void> => {
   const caseName = "self-improve";
-  const caseDir = join(root, "cases", caseName);
+  const config = JSON.parse(readFileSync(resolve(seatsFile ?? join(root,"seats.json")), "utf8")) as SeatsConfig;
+  const count = new Set([...config.seats, ...(config.arbiter ? [config.arbiter] : [])].map(inferModelFamily)).size;
+  const reviewers = Math.min(count - 1, config.seats.length);
+  if (dryRun) {
+    console.log(JSON.stringify({
+      web, shard, failover, focus, reviewers, rotation:"strict",
+      sources: SELF_AUDIT_MAPPINGS.filter(m=>existsSync(join(root,m.src))).map(m=>m.dest),
+      nextCommand: "node bin/council.ts self-improve",
+      note: "Repeat your options without --dry-run. No input files were changed.",
+    }, null, 2));
+    return;
+  }
+  mkdirSync(join(root,"cases"), {recursive:true});
+  const caseDir = mkdtempSync(join(root,"cases",".audit-input-"));
+  try {
   const sourcesDir = join(caseDir, "sources");
-  if (existsSync(sourcesDir)) rmSync(sourcesDir, { recursive: true, force: true });
-  mkdirSync(sourcesDir, { recursive: true });
+  mkdirSync(sourcesDir);
 
   const copied: string[] = [];
   for (const { src, dest } of SELF_AUDIT_MAPPINGS) {
@@ -711,25 +769,8 @@ ${focusSection}
 `;
 
   writeFileSync(join(caseDir, "case.md"), caseMd);
-  if (dryRun) {
-    console.log(
-      JSON.stringify(
-        {
-          preparedCase: caseName,
-          caseDir,
-          copiedSources: copied,
-          web,
-          failover,
-          shard,
-          nextCommand: `node bin/council.ts start ${caseName} --mode tribunal --preset self-improve --rotation balanced${web ? " --web" : ""}${failover ? " --failover" : ""}${shard ? " --shard" : ""}`,
-        },
-        null,
-        2,
-      ),
-    );
-    return;
-  }
-
+  writeFileSync(join(caseDir,"risk.json"),JSON.stringify({authority:"recommend",recipient:"none",
+    reversible:true,maxExposureMinor:0,currency:"USD",actions:[],language:"en",jurisdiction:"internal"}));
   await start(caseName, {
     noAutoResume,
     web,
@@ -742,10 +783,13 @@ ${focusSection}
     assigns: [],
     mode: "tribunal",
     preset: "self-improve",
-    schedule: { rotation: "balanced" },
+    schedule: { rotation: "strict", reviewers: String(reviewers) },
+    seatsFile,
+    inputDir:caseDir,
     roles: [],
     verifyStaged: copied,
   });
+  } finally { rmSync(caseDir, {recursive:true,force:true}); }
 };
 
 const main = async (args = process.argv.slice(2), automatic = false): Promise<void> => {
@@ -769,12 +813,16 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
       run: { type: "string" },
       key: { type: "string" },
       review: { type: "string" },
+      "second-review": { type:"string" },
+      adjudication:{type:"string"},
+      rubric:{type:"string"},
       checklist: { type: "string" },
       repeats: { type: "string" },
       "arm-order": { type: "string" },
       "cases-dir": { type: "string" },
       "keys-dir": { type: "string" },
       baseline: { type: "string" },
+      study: {type:"string"},
       "keep-on-reject": { type: "boolean", default: false },
       "skip-unit-tests": { type: "boolean", default: false },
       rotation: { type: "string" },
@@ -850,7 +898,6 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
       baseContender: values["base-contender"],
       candContender: values["cand-contender"],
       repeats,
-      keepOnReject: values["keep-on-reject"],
       skipUnitTests: values["skip-unit-tests"],
       note: (line) => console.error(`[evolve] ${line}`),
     });
@@ -858,6 +905,22 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
     if (report.verdict === "REJECT") process.exitCode = 1;
     return;
   }
+  if(command==="usage") {
+    if(!name) throw new Error("Use council usage <run-or-benchmark-directory>");
+    console.log(JSON.stringify(readUsage(resolve(name)),null,2));
+    return;
+  }
+  if (command==="study-status") {
+    if(!name) throw new Error("Use council study-status <registration.json>");
+    console.log(JSON.stringify(studyStatus(name,values["cases-dir"]?resolve(values["cases-dir"]):join(root,"cases")),null,2));
+    return;
+  }
+  if (command === "register-study") {
+    if(!name || !secondPositional) throw new Error("Use register-study <plan.json> <registration.json>");
+    console.log(JSON.stringify(registerStudy(name,secondPositional),null,2));
+    return;
+  }
+  if (values.study && command!=="compare") throw new Error("--study applies to compare. Set COUNCIL_STUDY before a registered benchmark.");
   if (command === "compare") {
     if (!name || !secondPositional) {
       throw new Error(
@@ -867,6 +930,7 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
     const repeats = values.repeats !== undefined ? Number(values.repeats) : 1;
     if (!Number.isInteger(repeats) || repeats < 1) throw new Error("--repeats must be a positive integer (>= 1).");
     const comparison = compareExperimentSuites(name, secondPositional, {
+      study: values.study,
       contender: values.contender,
       baseContender: values["base-contender"],
       candContender: values["cand-contender"],
@@ -888,14 +952,20 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
   if (values["arm-order"] && command !== "benchmark") {
     throw new Error("--arm-order applies only to council benchmark.");
   }
-  if (command === "grade") {
+  if (command === "grade" || command==="grade-roles") {
     if (!name || !values.run || [name, values.run].some(v => !v.trim() || v === "." || v === ".." || /[\\/]/.test(v)))
       throw new Error("Use council grade <case> --run <benchmark stamp> [--checklist <file> | --review <file> | --key <file>].");
     const dir = join(root, "cases", name, "benchmarks", values.run);
-    console.log(JSON.stringify(gradeTrial(dir, values.key, values.review, values.checklist), null, 2));
+    if(command==="grade-roles"){
+      console.log(JSON.stringify(gradeRoles(dir,values.review),null,2));
+      return;
+    }
+    console.log(JSON.stringify(gradeTrial(dir, values.key, values.review, values.checklist,{
+      second:values["second-review"],adjudication:values.adjudication,rubric:values.rubric
+    }), null, 2));
     return;
   }
-  if (values.key || values.review || values.checklist) throw new Error("Only the offline grade command accepts keys, checklists or reviews.");
+  if (values.key || values.review || values.checklist || values["second-review"] || values.adjudication || values.rubric) throw new Error("Only the offline grade command accepts keys, checklists or reviews.");
   if (values.run && command !== "resume" && !values.resume) throw new Error("--run selects a checkpoint for resume only.");
   if (values.resume && command !== "benchmark" && command !== "calibrate") throw new Error("Use council resume <case>.");
   const { routing, difficulty, risk, responsibility } = values;
@@ -937,8 +1007,8 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
       .map((m) => m.trim().toLowerCase())
       .filter(Boolean);
     for (const m of parsedMethods) {
-      if (m !== "solo" && m !== "bo3" && m !== "council" && m !== "tribunal") {
-        throw new Error(`Unknown benchmark method "${m}". Use comma-separated values from: solo,bo3,council,tribunal.`);
+      if (m !== "solo" && m !== "bo3" && m !== "independent" && m !== "council" && m !== "tribunal") {
+        throw new Error(`Unknown benchmark method "${m}". Use comma-separated values from: solo,bo3,independent,council,tribunal.`);
       }
     }
     const armOrder = values["arm-order"] as "shuffled" | "fixed" | undefined;
@@ -1011,6 +1081,7 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
   }
   if (command === "self-improve") {
     return selfImprove({
+      seatsFile: values["seats-file"],
       noAutoResume: values["no-auto-resume"],
       focus: values.focus ?? "",
       web: !values["no-web"],

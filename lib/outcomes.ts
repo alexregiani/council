@@ -1,10 +1,13 @@
 // Offline adjudication. Keep answer keys out of the dossier, model prompts and benchmark scores.
 import { existsSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename,dirname,join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { BenchmarkResult } from "./benchmark.ts";
 import { evaluateContenderChecklist, type ChecklistManifest } from "./checklist.ts";
-import { sha256 } from "./intake.ts";
+import { assertCoverage, sha256 } from "./intake.ts";
+import {verifyArchive} from "./archive.ts";
+import { usage } from "./control.ts";
+import { pairedReview,type ReviewOptions } from "./adjudication.ts";
 import { readTrial } from "./trials.ts";
 import { allowsLearning, MIN_CASES } from "./learning.ts";
 import type { Allocation } from "./rotation.ts";
@@ -17,6 +20,7 @@ const text = (s: unknown) => typeof s === "string" && !!s.trim();
 const integer = (n: number) => Number.isSafeInteger(n) && n >= 0;
 type Matrix = { tp: number; fn: number; fp: number; tn: number };
 type Label = {
+  severeEscape?:boolean; escalated?:boolean; requiredHandoff?:boolean;
   correct: boolean;
   evidence: string;
   critical?: Matrix | null;
@@ -26,6 +30,9 @@ type Label = {
   roles?: Record<string, boolean | null>;
 };
 type Grade = {
+  gradedAt:string;
+  trialHash:string;
+  panel?:ReturnType<typeof pairedReview>["panel"];
   benchmarkHash: string;
   source: string;
   reviewer: string;
@@ -41,8 +48,28 @@ type ReviewItem = {
   work: { token: string; role: string; findings: unknown }[];
 };
 function loadTrial(dir: string) {
-  if (readTrial(dir).at(-1)?.state !== "completed") throw new Error("Only completed trials can be graded.");
+  const events=readTrial(dir);
+  if (events.at(-1)?.state !== "completed") throw new Error("Only completed trials can be graded.");
   const b = json<BenchmarkResult>(join(dir, "benchmark.json"));
+  if(b.provenance?.study && (events[0].state!=="planned" || !events.some(e=>e.state==="attempted") ||
+      events.filter(e=>e.state==="completed").length!==1 ||
+      events.some((e,i)=>i>0 && Date.parse(e.at)<Date.parse(events[i-1].at))))
+    throw new Error("Incomplete or inconsistent registered trial history.");
+  const identity=assertCoverage(join(dir,"dossier"));
+  if (!text(readFileSync(join(dir,"dossier","case.md"),"utf8")) ||
+      b.provenance?.contentSha256!==identity.contentSha256 || b.provenance?.indexSha256!==identity.indexSha256)
+    throw new Error("Missing or changed master dossier.");
+  if (!b.contenders.length || new Set(b.contenders.map(c=>c.contenderId)).size!==b.contenders.length)
+    throw new Error("Missing or duplicate contender records.");
+  if (b.provenance.coverageHash && b.provenance.coverageHash!==digest(join(dir,"coverage.json")))
+    throw new Error("The master coverage manifest changed.");
+  const meter=b.provenance.usageHash ? usage(dir):undefined;
+  if(meter && (b.provenance.usageHash!==sha256(JSON.stringify(meter)) || b.execution?.t3Turns!==meter.turns))
+    throw new Error("Changed or incomplete execution ledger.");
+  const parent=dirname(dir);
+  const split=join(["benchmarks","calibrations"].includes(basename(parent))?dirname(parent):parent,"eval-split.json");
+  if (b.provenance.splitHash && b.provenance.splitHash!==(existsSync(split)?digest(split):"absent"))
+    throw new Error("Evaluation split or cluster changed after enrollment.");
   const benchmarkHash = digest(join(dir, "benchmark.json"));
   const lock = json<{ benchmarkHash: string; experimentDigest: string; drafts: Record<string, string> }>(
     join(dir, "experiment.json"),
@@ -54,12 +81,19 @@ function loadTrial(dir: string) {
     lock.experimentDigest !== b.provenance.experimentDigest
   )
     throw new Error("Missing or changed benchmark seal. Grade a new completed benchmark.");
+  if (b.provenance.protocolDigest) {
+    const {study,coverageHash,splitHash,claimPolicy,enrollment,protocolDigest}=b.provenance;
+    const plan=json(join(dir,"routing.json"));
+    const provenance={study,coverageHash,splitHash,claimPolicy,enrollment};
+    if(sha256(JSON.stringify({benchmarkId:b.benchmarkId,identity,plan,protocolDigest,provenance}))!==lock.experimentDigest)
+      throw new Error("Benchmark plan, roster or dossier changed.");
+  }
   const entries = b.contenders
     .map((c) => {
       const id = c.contenderId;
       if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)) throw new Error("Unsafe contender ID.");
       const folder = join(dir, "contenders", id);
-      const singleModel = c.method === "solo" || c.method === "bo3";
+      const singleModel = c.method === "solo" || c.method === "bo3" || c.method==="independent";
       const files = ["answer.md", "telemetry.json", ...(singleModel ? [] : ["result.json"])];
       if (sha256(JSON.stringify(files.map((f) => digest(join(folder, f))))) !== lock.drafts[id])
         throw new Error("Edited answer or telemetry. Cannot adjudicate this benchmark.");
@@ -90,11 +124,15 @@ function loadTrial(dir: string) {
       return { c, item, t, people, result };
     })
     .sort((x, y) => x.item.token.localeCompare(y.item.token));
-  return { b, entries, benchmarkHash };
+  if(b.provenance.usageHash) verifyArchive(dir);
+  return { b, entries, benchmarkHash, meter, events, trialHash:digest(join(dir,"trial.json")) };
 }
 
 type Trial = ReturnType<typeof loadTrial>;
 function validate(trial: Trial, g: Grade) {
+  if ((g.trialHash && g.trialHash!==trial.trialHash) || (trial.b.provenance?.study &&
+      (!g.trialHash || !Number.isFinite(Date.parse(g.gradedAt)) || Date.parse(g.gradedAt)<Date.parse(trial.events.at(-1)!.at))))
+    throw new Error("Trial history or adjudication time changed.");
   if (
     g.benchmarkHash !== trial.benchmarkHash ||
     !["expert", "exact", "checklist"].includes(g.kind) ||
@@ -140,13 +178,15 @@ function validate(trial: Trial, g: Grade) {
   }
 }
 
-export function gradeTrial(dir: string, key?: string, review?: string, checklist?: string) {
+export function gradeTrial(dir: string, key?: string, review?: string, checklist?: string, options:ReviewOptions={}) {
   const trial = loadTrial(dir);
   const { b, entries, benchmarkHash } = trial;
   const contentSha256 = b.provenance!.contentSha256;
   const path = join(dir, "adjudication.json");
   if (existsSync(path)) throw new Error("A grade is already recorded. Existing evaluations are immutable.");
   const supplied = [key, review, checklist].filter(Boolean);
+  const paired=!!(options.second||options.adjudication||options.rubric);
+  if (paired && !review) throw new Error("Use --review with --second-review and --rubric.");
   if (supplied.length === 0) {
     const template = join(dir, "review-template.json");
     if (!existsSync(template))
@@ -159,16 +199,17 @@ export function gradeTrial(dir: string, key?: string, review?: string, checklist
             source: "",
             reviewer: "",
             independent: false,
+            qualified:false, minutes:null, rubricHash:"",
             judgeCostMicroUsd: null,
             items: entries.map(({ item }) => ({
-              ...item,
-              correct: null,
+              token:item.token,answer:item.answer,answerSha256:item.answerSha256,work:[],
+              correct: null, severeEscape:null, escalated:null, positives:[],
               evidence: "",
               critical: null,
               arbiterError: null,
               overturned: null,
               costMicroUsd: null,
-              roles: Object.fromEntries(item.work.map((w) => [w.token, null])),
+              roles: {},
             })),
           },
           null,
@@ -194,7 +235,7 @@ export function gradeTrial(dir: string, key?: string, review?: string, checklist
   if (data.contentSha256 !== contentSha256 || data.independent !== true)
     throw new Error("Require independent reference and matching dossier contentSha256.");
   const g: Grade = {
-    benchmarkHash,
+    benchmarkHash,gradedAt:new Date().toISOString(),trialHash:trial.trialHash,
     kind: key ? "exact" : checklist ? "checklist" : "expert",
     source: data.source,
     reviewer: data.reviewer,
@@ -202,7 +243,9 @@ export function gradeTrial(dir: string, key?: string, review?: string, checklist
     labels: {},
     judgeCostMicroUsd: data.judgeCostMicroUsd,
   };
-  if (key) {
+  if (paired) {
+    Object.assign(g,pairedReview(review!,options,benchmarkHash,contentSha256,entries.map(e=>e.item)));
+  } else if (key) {
     if (!text(data.expected)) throw new Error("An exact reference needs a nonempty expected string.");
     for (const { item } of entries)
       g.labels[item.token] = {
@@ -212,7 +255,7 @@ export function gradeTrial(dir: string, key?: string, review?: string, checklist
   } else if (checklist) {
     const manifest = JSON.parse(raw) as ChecklistManifest;
     const taskPath = join(dir, "dossier", "case.md");
-    const taskText = existsSync(taskPath) ? readFileSync(taskPath, "utf8") : "";
+    const taskText = readFileSync(taskPath, "utf8");
     for (const { item, result } of entries) {
       g.labels[item.token] = evaluateContenderChecklist({
         manifest,
@@ -230,17 +273,67 @@ export function gradeTrial(dir: string, key?: string, review?: string, checklist
         !observed ||
         observed.answer !== item.answer ||
         observed.answerSha256 !== item.answerSha256 ||
-        !isDeepStrictEqual(observed.work, JSON.parse(JSON.stringify(item.work)))
+        !isDeepStrictEqual(observed.work, [])
       )
         throw new Error("Edited review evidence or missing entry.");
       const { correct, evidence, critical, arbiterError, overturned, costMicroUsd, roles } = observed;
       g.labels[item.token] = { correct, evidence, critical, arbiterError, overturned, costMicroUsd, roles };
     }
   }
+  if(trial.meter?.costMicroUsd!=null) {
+    const cost=(id:string)=>{
+      const rows=trial.meter!.rows.filter(r=>r.contender===id);
+      if(!rows.length) throw new Error("Missing metered arm "+id);
+      return rows.reduce((sum,r)=>sum+r.receipt!.costMicroUsd,0);
+    };
+    for (const {c,item} of entries) g.labels[item.token].costMicroUsd=cost(c.contenderId);
+    g.judgeCostMicroUsd=cost("controller");
+  }
+  if(b.provenance?.study && !g.panel) throw new Error("Confirmatory grading requires two independent reviews against a frozen rubric.");
   validate(trial, g);
   const gradeHash = sha256(JSON.stringify(g));
   writeFileSync(path, JSON.stringify({ ...g, gradeHash }, null, 2), { flag: "wx", mode: 0o600 });
-  return { path, reviewed: entries.length, correct: Object.values(g.labels).filter((l) => l.correct).length };
+  return { path, ...(g.panel?{agreement:g.panel.agreement}:{}), reviewed: entries.length, correct: Object.values(g.labels).filter((l) => l.correct).length };
+}
+
+// Disclose process evidence only once the answer-only grade is immutable.
+type ProcessGrade={gradeHash:string; reviewer:string;independent:boolean; rows:{
+  token:string; role:string; findings:unknown; success:boolean|null; evidence:string;
+}[]};
+function processLabels(t:Trial,g:Grade,file:string) {
+  const form=json<ProcessGrade>(file);
+  const people=t.entries.flatMap(e=>e.item.work);
+  if(form.gradeHash!==sha256(JSON.stringify(g))||!text(form.reviewer)||form.independent!==true||
+      !Array.isArray(form.rows)||form.rows.length!==people.length)
+    throw new Error("Missing independent process grade or changed primary grade.");
+  const labels=new Map<string,boolean|null>();
+  for(const p of people) {
+    const row=form.rows.find(r=>r.token===p.token);
+    if(!row||row.role!==p.role||!isDeepStrictEqual(row.findings,p.findings)||
+      (row.success!==null && (typeof row.success!=="boolean"||!text(row.evidence)||p.findings==null)))
+      throw new Error("Missing or changed process evidence.");
+    labels.set(row.token,row.success);
+  }
+  return {form,labels};
+}
+export function gradeRoles(dir:string,file?:string) {
+  const t=loadTrial(dir);
+  const frozen=join(dir,"adjudication.json");
+  if(!existsSync(frozen)) throw new Error("Freeze answer grades before disclosing roles.");
+  const {gradeHash,...g}=json<Grade & {gradeHash:string}>(frozen);
+  if(sha256(JSON.stringify(g))!==gradeHash||g.kind!=="expert") throw new Error("Requires a frozen expert grade.");
+  validate(t,g);
+  const record=join(dir,"process-review.json");
+  if(existsSync(record)) throw new Error("Process grades already recorded.");
+  if(!file){
+    const template=join(dir,"process-template.json");
+    const rows=t.entries.flatMap(e=>e.item.work.map(item=>({...item,success:null,evidence:""})));
+    if(!existsSync(template))writeFileSync(template,JSON.stringify({gradeHash,reviewer:"",independent:false,rows},null,2),{flag:"wx",mode:0o600});
+    return {template};
+  }
+  const {form}=processLabels(t,g,file);
+  writeFileSync(record,JSON.stringify({...form,digest:sha256(JSON.stringify(form))},null,2),{flag:"wx",mode:0o600});
+  return {record,graded:form.rows.filter(r=>r.success!=null).length};
 }
 
 export type Outcome = {
@@ -255,6 +348,13 @@ export type Outcome = {
   id: string;
   kind: string;
   grade?: Label;
+  eligible?: boolean;
+  independentlyReviewed?:boolean;
+  timeToGradeMs?:number;
+  referenceHash?:string;
+  agreement?:ReturnType<typeof pairedReview>["panel"]["agreement"];
+  reviewerMinutes?:number;
+  metered?:boolean;
   judgeCost?: number | null;
   score: number;
   digest: string;
@@ -274,6 +374,13 @@ export function outcomes(dir: string): Outcome[] {
     validate(trial, record);
     g = record;
   }
+  const processFile=join(dir,"process-review.json");
+  let processGrades=new Map<string,boolean|null>();
+  if(existsSync(processFile)) {
+    const {digest,...form}=json<ProcessGrade & {digest:string}>(processFile);
+    if(!g || sha256(JSON.stringify(form))!==digest) throw new Error("Changed process grade.");
+    processGrades=processLabels(trial,g,processFile).labels;
+  }
   return entries.map(({ c, item, people, t }) => {
     const grade = g?.labels[item.token];
     return {
@@ -288,6 +395,13 @@ export function outcomes(dir: string): Outcome[] {
       id: c.contenderId,
       kind: g?.kind ?? "ungraded",
       grade,
+      timeToGradeMs:g?.gradedAt?Date.parse(g.gradedAt)-Date.parse(trial.events[0].at):undefined,
+      referenceHash:g?.referenceHash,
+      independentlyReviewed:!!g?.panel,agreement:g?.panel?.agreement,
+      reviewerMinutes:g?.panel?.forms.reduce((sum,r)=>sum+r.minutes,0),
+      metered:trial.meter?.costMicroUsd!=null,
+      eligible: b.diagnostics?.hold===false && !grade?.severeEscape && (c.eligibility==="eligible" ||
+        (c.eligibility==="review" && !!g?.panel && !!grade?.requiredHandoff && !!grade.escalated && grade.correct)) ,
       judgeCost: g?.judgeCostMicroUsd,
       score: c.rawMeanScore,
       digest: item.answerSha256,
@@ -300,7 +414,7 @@ export function outcomes(dir: string): Outcome[] {
         success:
           c.method === "solo" || c.method === "bo3"
             ? (grade?.correct ?? null)
-            : (grade?.roles?.[work.token] ?? (arbiter && grade?.arbiterError != null ? !grade.arbiterError : null)),
+            : (processGrades.get(work.token) ?? grade?.roles?.[work.token] ?? (arbiter && grade?.arbiterError != null ? !grade.arbiterError : null)),
       })),
     };
   });
@@ -420,6 +534,7 @@ export function exportOutcomes(data: Outcome[], add: Add) {
       "row",
       "source",
       "answer_sha256",
+      "time_to_grade_ms","eligible","independently_reviewed","metered","safe_success","severe_escape","required_handoff","escalated",
       "correct",
       "arbiter_error",
       "overturned",
@@ -440,6 +555,9 @@ export function exportOutcomes(data: Outcome[], add: Add) {
         o.row,
         o.kind,
         o.digest,
+        o.timeToGradeMs??null,o.eligible??null,o.independentlyReviewed??null,o.metered??null,
+        o.grade && o.independentlyReviewed ? !!(o.eligible && o.grade.correct) : null,
+        o.grade?.severeEscape??null,o.grade?.requiredHandoff??null,o.grade?.escalated??null,
         o.grade?.correct ?? null,
         o.grade?.arbiterError ?? null,
         o.grade?.overturned ?? null,
@@ -507,10 +625,16 @@ export function exportOutcomes(data: Outcome[], add: Add) {
       ];
     }),
   );
+  add("ReviewAgreement","review-agreement.csv",["benchmark","answers","agree_positive","agree_negative","discordant",
+    "agreement","positive_agreement","negative_agreement","adjudication_rate","reviewer_minutes"],
+    groups(data.filter(o=>!!o.agreement),o=>o.benchmark).map(([o])=>{
+      const a=o.agreement!;
+      return [o.benchmark,a.n,a.yes,a.no,a.discordant,a.agreement,a.positive,a.negative,a.adjudicationRate,o.reviewerMinutes??null];
+    }));
   add(
     "TrialCosts",
     "trial-costs.csv",
-    ["benchmark", "source", "judge_micro_usd", "production_micro_usd", "verified_correct", "total_usd_per_correct"],
+    ["benchmark", "source", "judge_micro_usd", "production_micro_usd", "graded_correct", "total_usd_per_correct","safe_successes","measured_production_usd_per_safe_success"],
     groups(data, (x) => x.benchmark).map((xs) => {
       const o = xs[0],
         judge = o.judgeCost;
@@ -518,6 +642,7 @@ export function exportOutcomes(data: Outcome[], add: Add) {
         ? xs.reduce((s, x) => s + x.grade!.costMicroUsd!, 0)
         : null;
       const correct = o.grade ? xs.filter((x) => x.grade!.correct).length : null;
+      const safe=o.independentlyReviewed?xs.filter(x=>x.eligible && x.grade?.correct).length:null;
       if (cost != null && !integer(cost + (judge ?? 0))) throw new Error("Cost exceeds exact integer range");
       return [
         o.benchmark,
@@ -526,6 +651,7 @@ export function exportOutcomes(data: Outcome[], add: Add) {
         cost,
         correct,
         correct && cost != null && judge != null ? (cost + judge) / 1e6 / correct : null,
+        safe,safe && cost!=null && xs.every(x=>x.metered)?cost/1e6/safe:null,
       ];
     }),
   );

@@ -115,6 +115,8 @@ if (verb === "list") {
       }
       return undefined;
     });
+    if (process.env.FAKE_ANSWER_MODE === "pass" && output && typeof output === "object" && "answer" in output)
+      output.answer = "Verified redline: capped Section 4 and Section 9 data breach exposure at 2x fees and fixed Section 2 Purchase Order precedence.";
     console.log(JSON.stringify({ ...turn, status: "completed", output }));
   }
 }

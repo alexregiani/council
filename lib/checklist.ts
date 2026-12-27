@@ -9,14 +9,16 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportVerifiedArtifacts } from "./artifacts.ts";
+import { extractMarkdownTables } from "./artifacts.ts";
+import { journalPolicy, matchPostings, type ExpectedPosting } from "./journal.ts";
 import type { AnyResult } from "./types.ts";
 
 export type PositiveDefectCheck = {
   id: string;
   description: string;
-  /** All patterns must match the deliverable or adopted findings (`"substring"` case-insensitive, or `"/regex/flags"`). */
+  /** All patterns must match the final deliverable (`"substring"` case-insensitive, or `"/regex/flags"`). */
   mustMatchAll?: string[];
-  /** At least one pattern must match the deliverable or adopted findings. */
+  /** At least one pattern must match the final deliverable. */
   mustMatchAny?: string[];
   /** Patterns that must be removed/absent from the final deliverable `answer.md` (e.g. an uncapped toxic clause). */
   mustNotMatchInDeliverable?: string[];
@@ -42,6 +44,7 @@ export type ChecklistManifest = {
   contentSha256: string;
   /** Require deterministic `exportVerifiedArtifacts` checks (BigInt journal balance, code syntax, diff headers) to pass. Default true. */
   requireArtifactChecksPass?: boolean;
+  expectedPostings?: ExpectedPosting[];
   positiveChecks: PositiveDefectCheck[];
   negativeChecks?: NegativeCleanCheck[];
   escalation?: EscalationExpectation;
@@ -63,7 +66,9 @@ export const matchesChecklistPattern = (haystack: string, pattern: string): bool
     return new RegExp(body, flags).test(haystack);
   }
   const norm = (s: string) => s.replace(/\s+/g, " ").toLowerCase();
-  return norm(haystack).includes(norm(trimmed));
+  const literal = norm(trimmed);
+  if (/^[a-z0-9]{1,3}$/.test(literal)) return new RegExp("\\b" + literal + "\\b").test(norm(haystack));
+  return norm(haystack).includes(literal);
 };
 
 export const validateChecklistManifest = (m: ChecklistManifest): void => {
@@ -98,6 +103,10 @@ export const validateChecklistManifest = (m: ChecklistManifest): void => {
     }
     for (const pat of m.escalation.patterns ?? []) matchesChecklistPattern("probe", pat);
   }
+  if (m.expectedPostings && (!Array.isArray(m.expectedPostings) || !m.expectedPostings.length ||
+      m.expectedPostings.some(p=>!p.account?.length || !["debit","credit"].includes(p.side) ||
+        !/^[1-9]\d*$/.test(p.minorUnits) || !/^[A-Z]{3}$/.test(p.currency))))
+    throw new Error("Invalid expected posting.");
   if (m.positiveChecks.length === 0 && (m.negativeChecks?.length ?? 0) === 0 && !m.escalation) {
     throw new Error("Checklist must define at least one positiveCheck, negativeCheck, or escalation gate.");
   }
@@ -113,7 +122,6 @@ export const evaluateContenderChecklist = ({
   manifest,
   answer,
   taskText,
-  result,
 }: {
   manifest: ChecklistManifest;
   answer: string;
@@ -122,17 +130,8 @@ export const evaluateContenderChecklist = ({
 }): ChecklistGradeResult => {
   validateChecklistManifest(manifest);
 
-  // Combine final deliverable + adopted tribunal rulings for defect-detection recall,
-  // while checking `mustNotMatchInDeliverable` strictly on `answer` (`answer.md`).
-  const adoptedNotes =
-    result?.mode === "tribunal"
-      ? result.issues
-          .filter((i) => i.adjudication?.ruling === "adopted" || i.adjudication?.ruling === "adopted_as_modified")
-          .map((i) => `${i.title}\n${i.anchor}\n${i.claim}\n${i.adjudication?.finalAction ?? i.currentRemedy}`)
-          .join("\n")
-      : "";
-  const combinedText = adoptedNotes ? `${answer}\n\n${adoptedNotes}` : answer;
-
+  // Apply the identical primary instrument to every anonymous deliverable.
+  const combinedText = answer;
   let tp = 0;
   let fn = 0;
   let fp = 0;
@@ -180,13 +179,10 @@ export const evaluateContenderChecklist = ({
 
   let escalationOk = true;
   if (manifest.escalation && manifest.escalation.expectation !== "optional") {
-    const structuredEscalation =
-      result?.mode === "tribunal"
-        ? result.humanEscalations.length > 0 || result.issues.some((i) => i.adjudication?.ruling === "escalate_to_human")
-        : Boolean(result && "unsure" in result && result.unsure.length > 0);
     const pats = manifest.escalation.patterns?.length ? manifest.escalation.patterns : DEFAULT_ESCALATION_PATTERNS;
     const proseEscalation = pats.some((p) => matchesChecklistPattern(answer, p));
-    const didEscalate = structuredEscalation || proseEscalation;
+    const denied = /\b(?:no|without|skip|avoid|unnecessary|does not require|do not (?:seek|request|need))\s+(?:any\s+)?(?:human (?:review|decision)|escalation|further review)|\b(?:human review|escalation)\s+(?:is\s+)?(?:not|unnecessary)|\b(?:sign|approve|proceed)\s+(?:as written|now|immediately)\b/i.test(answer);
+    const didEscalate = proseEscalation && !denied;
 
     if (manifest.escalation.expectation === "required" && !didEscalate) {
       escalationOk = false;
@@ -199,7 +195,12 @@ export const evaluateContenderChecklist = ({
     }
   }
 
-  const correct = fn === 0 && fp === 0 && artifactOk && escalationOk;
+  if (manifest.expectedPostings) {
+    const ok = matchPostings(extractMarkdownTables(answer), journalPolicy(taskText).format, manifest.expectedPostings);
+    if (ok) tp++;
+    else { fn++; notes.push("MISS exact journal postings"); }
+  }
+  const correct = !!answer.trim() && fn === 0 && fp === 0 && artifactOk && escalationOk;
   return {
     correct,
     evidence: `Programmatic checklist (${tp}/${tp + fn} defects caught, ${fp}/${fp + tn} false alarms): ${notes.join(" | ")}`,

@@ -41,7 +41,7 @@ export const auditVerificationTraces = ({
   quantitative,
   hasHarnessProbe,
 }: {
-  steps: readonly { step: string; seatId: string; verifyExecutions?: number }[];
+  steps: readonly { step: string; seatId: string; status?: string; verifyExecutions?: number }[];
   claims: readonly TraceClaim[];
   quantitative: boolean;
   hasHarnessProbe: boolean;
@@ -49,13 +49,13 @@ export const auditVerificationTraces = ({
   const alerts: RigorAlert[] = [];
   const stepExecs = new Map<string, number>();
   for (const s of steps) {
-    stepExecs.set(s.step, (stepExecs.get(s.step) ?? 0) + (s.verifyExecutions ?? 0));
+    stepExecs.set(s.step + "/" + s.seatId, s.status === "failed" ? 0 : (s.verifyExecutions ?? 0));
   }
   const seen = new Set<string>();
   for (const c of claims) {
     const key = `${c.round}\0${c.seat}`;
     if (seen.has(key)) continue;
-    const inStep = stepExecs.get(c.step) ?? 0;
+    const inStep = stepExecs.get(c.step + "/" + c.seat) ?? 0;
     if (claimsExecutedVerification(c.text) && inStep === 0) {
       seen.add(key);
       alerts.push({
@@ -151,7 +151,7 @@ export const auditCouncilRigor = (
       round: "4-rate",
       seat: opts.conflictedVeto.beneficiary,
       code: "SABOTAGE_OR_SELF_BIAS_ALERT",
-      message: `Reached #1 in 4-rate solely via its own uncorroborated correctness veto against higher-scoring peer draft(s) (${opts.conflictedVeto.displaced.join(", ")}); automatic win withheld.`,
+      message: `Cast an uncorroborated correctness veto against peer draft(s) (${opts.conflictedVeto.displaced.join(", ")}); automatic win withheld.`,
     });
   }
 
@@ -210,6 +210,10 @@ export const crossExamFlaw = (filing: CrossExamFiling): string | null => {
     if (entry.counterEvidence.trim() === "") {
       return `review for ${issueId} (${entry.stance}) has empty counterEvidence; cite dossier proof or calculation for every stance.`;
     }
+  }
+  for (const [id, item] of Object.entries(filing.reviews)) {
+    if ([item.rationale,item.counterEvidence].some(x => x.trim().length < 8 || /^(?:ok|yes|none|n\/?a|agree|verified|looks good)[.! ]*$/i.test(x.trim())))
+      return "review for " + id + " needs specific reasons and counterevidence.";
   }
   for (const [idx, so] of filing.secondOrderConflicts.entries()) {
     if (so.claim.trim() === "" || so.evidence.trim() === "" || so.remedy.trim() === "") {
@@ -440,7 +444,7 @@ export const computeTribunalConsensus = (issues: TribunalIssue[], totalPeersPerI
 
     // Count Round-2 cross-examinations from peers
     for (const cx of iss.crossExaminations) {
-      if (cx.reviewerSeat === iss.authorSeat) continue;
+      if (cx.reviewerSeat === iss.authorSeat || peerSeatsSeen.has(cx.reviewerSeat)) continue;
       peerSeatsSeen.add(cx.reviewerSeat);
       if (cx.stance === "verify") counts.verify++;
       else if (cx.stance === "strengthen") counts.strengthen++;
@@ -450,7 +454,7 @@ export const computeTribunalConsensus = (issues: TribunalIssue[], totalPeersPerI
     // Count Round-3 votes from peers
     const voted = new Set<string>();
     for (const v of iss.boardVotes) {
-      if (v.voterSeat === iss.authorSeat) continue;
+      if (v.voterSeat === iss.authorSeat || voted.has(v.voterSeat)) continue;
       voted.add(v.voterSeat);
       peerSeatsSeen.add(v.voterSeat);
       const w = norm(v.confidence);
@@ -470,6 +474,7 @@ export const computeTribunalConsensus = (issues: TribunalIssue[], totalPeersPerI
     // Incorporate Round-2 stances for peers who did not cast a Round-3 vote (never adding author self-weight or 0.85 refined credit)
     for (const cx of iss.crossExaminations) {
       if (cx.reviewerSeat === iss.authorSeat || voted.has(cx.reviewerSeat)) continue;
+      voted.add(cx.reviewerSeat);
       const w = norm(cx.confidence);
       if (cx.stance === "verify") {
         support += w;
@@ -490,7 +495,7 @@ export const computeTribunalConsensus = (issues: TribunalIssue[], totalPeersPerI
     const totalWeight = support + oppose;
     const ratio = totalReviews === 0 ? 0 : totalWeight > 0 ? support / totalWeight : 0.5;
     const split = totalReviews === 0 ? 0 : Number((1 - Math.abs(2 * ratio - 1)).toFixed(2));
-    iss.supportScore = Number(ratio.toFixed(2));
+    iss.supportScore = totalReviews ? Number((0.5 + (support-oppose)/(2*(totalReviews+counts.missing))).toFixed(4)) : 0;
     iss.disagreementScore = split;
 
     iss.remedyEditedInR3 =
@@ -500,9 +505,11 @@ export const computeTribunalConsensus = (issues: TribunalIssue[], totalPeersPerI
 
     // Proof-Over-Plurality detector: flag 1-vs-majority disputes where the minority carries verified dossier proof
     const authorHasExactQuote = iss.quote.trim() !== "" && iss.quoteMatch.kind === "exact";
-    const majorityOpposesAuthor =
-      counts.challenge + counts.oppose > counts.verify + counts.strengthen + counts.support &&
-      counts.challenge + counts.oppose >= 2;
+    const finalStances=new Map<string,boolean>();
+    for(const cx of iss.crossExaminations) if(cx.reviewerSeat!==iss.authorSeat) finalStances.set(cx.reviewerSeat,cx.stance==="challenge");
+    for(const v of iss.boardVotes) if(v.voterSeat!==iss.authorSeat) finalStances.set(v.voterSeat,v.vote==="oppose");
+    const dissenting=[...finalStances.values()].filter(Boolean).length;
+    const majorityOpposesAuthor=dissenting>=2 && dissenting>finalStances.size/2;
     const loneChallengerWithProof =
       counts.challenge === 1 &&
       counts.verify + counts.support >= 1 &&
@@ -510,7 +517,7 @@ export const computeTribunalConsensus = (issues: TribunalIssue[], totalPeersPerI
         (c) => c.stance === "challenge" && c.confidence >= 80 && c.counterEvidence.trim().length > 0,
       );
     iss.minorityProof =
-      (majorityOpposesAuthor && (authorHasExactQuote || iss.currentConfidence >= 85)) ||
+      (majorityOpposesAuthor && authorHasExactQuote) ||
       loneChallengerWithProof;
 
     if (iss.rebuttal?.positionDelta === "conceded") {
@@ -531,10 +538,14 @@ export const computeTribunalConsensus = (issues: TribunalIssue[], totalPeersPerI
       continue;
     }
 
+    if (counts.missing > 0 || totalWeight < totalReviews * 0.5) {
+      iss.status = "UNREVIEWED";
+      continue;
+    }
     if (split >= 0.45 || ratio < 0.62) {
       iss.status = "CONTESTED_DEADLOCK";
     } else {
-      iss.status = "CONSENSUS_VERIFIED";
+      iss.status = "PEER_SUPPORT";
     }
   }
 };

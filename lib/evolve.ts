@@ -1,15 +1,7 @@
 // Pinned-Evaluator External Worktree Evolution Runner (`council evolve-check`).
 //
-// Enforces the core Eval-Driven Development anti-Goodharting law:
-//  1. Runs strictly from trusted `main` (`root`), NEVER trusting the candidate branch's own grading or comparison code.
-//  2. Runs `npm test` inside `<candidate-worktree>` first to catch compilation/regression breaks fast.
-//  3. Replays the exact baseline dossiers, methods, and `--rotation-index` rows inside `<candidate-worktree>` using
-//     `main`'s pinned `seats.json` so a candidate branch cannot swap models or cherry-pick easier role assignments.
-//  4. Grades every finished candidate benchmark externally using `main`'s immutable `gradeTrial` + external `--keys-dir`
-//     (verified outside `main`, `<candidate-worktree>`, `--baseline`, and `~/.council/sandbox`), then gates with
-//     `main`'s `compareExperimentSuites` (`--repeats <k>` `pass^k`).
-//  5. Removes only clean, unchanged linked branches at `<candidate-worktree>` on `REJECT` (unless `--keep-on-reject` or transient provider quota outage),
-//     and preserves winning/inconclusive branches untouched for human review without ever auto-merging into `main`.
+// Run only operator-reviewed code in a disposable environment. The trusted checkout
+// grades the replay with external references. Preserve every candidate for review.
 import { spawnSync } from "node:child_process";
 import {
   cpSync,
@@ -39,7 +31,6 @@ export type EvolutionStage =
   | "holdout_comparison";
 
 export type EvolutionAction =
-  | "removed_git_worktree"
   | "kept_rejected_for_inspection"
   | "staged_for_human_review"
   | "preserved_inconclusive";
@@ -68,40 +59,6 @@ const isOverlap = (a: string, b: string): boolean => {
 };
 
 const sleepMs = (ms: number) => new Promise((res) => setTimeout(res, ms));
-
-const isLinkedWorktreeOf = (absRoot: string, candRoot: string): boolean => {
-  const gitEntry = join(candRoot, ".git");
-  if (!existsSync(gitEntry)) return false;
-  try {
-    if (!lstatSync(gitEntry).isFile()) return false;
-  } catch {
-    return false;
-  }
-  const listed = spawnSync("git", ["-C", absRoot, "worktree", "list", "--porcelain"], { encoding: "utf8" });
-  if (listed.status !== 0) return false;
-  for (const line of listed.stdout.split("\n")) {
-    if (!line.startsWith("worktree ")) continue;
-    const wtPath = line.slice("worktree ".length).trim();
-    if (!wtPath || !existsSync(wtPath)) continue;
-    const resolvedWt = realpathSync(wtPath);
-    if (resolvedWt !== absRoot && resolvedWt === candRoot) return true;
-  }
-  return false;
-};
-
-// Only a clean linked checkout backed by a branch is disposable. Include ignored files
-// because Git will otherwise silently remove them along with the worktree.
-const disposableRevision = (root: string, candidate: string): string | undefined => {
-  if (!isLinkedWorktreeOf(root, candidate)) return;
-  const git = (...args: string[]) => {
-    const r = spawnSync("git", ["-C", candidate, ...args], { encoding: "utf8" });
-    return r.status === 0 ? r.stdout.trim() : undefined;
-  };
-  const branch = git("symbolic-ref", "-q", "HEAD");
-  const head = git("rev-parse", "HEAD");
-  if (!branch || !head || git("status", "--porcelain", "--untracked-files=all", "--ignored") !== "") return;
-  return branch + "@" + head;
-};
 
 type KeyMatch = { kind: "checklist" | "exact"; path: string };
 
@@ -155,6 +112,7 @@ const stageCleanCaseFromBaselineTrial = (bTrialDir: string, candCaseDir: string)
   mkdirSync(candCaseDir);
   writeFileSync(join(candCaseDir, "eval-split.json"), JSON.stringify({ split: "holdout" }));
   cpSync(join(dossier, "case.md"), join(candCaseDir, "case.md"));
+  if(existsSync(join(dossier,"risk.json"))) cpSync(join(dossier,"risk.json"),join(candCaseDir,"risk.json"));
   const originals = join(dossier, "originals");
   const files = join(dossier, "files");
   const sources = join(candCaseDir, "sources");
@@ -254,7 +212,6 @@ export const runPinnedWorktreeEvolutionCheck = async ({
   baseContender,
   candContender,
   repeats = 1,
-  keepOnReject = false,
   skipUnitTests = false,
   note = () => {},
 }: {
@@ -267,7 +224,6 @@ export const runPinnedWorktreeEvolutionCheck = async ({
   baseContender?: string;
   candContender?: string;
   repeats?: number;
-  keepOnReject?: boolean;
   skipUnitTests?: boolean;
   note?: (line: string) => void;
 }): Promise<EvolutionCheckReport> => {
@@ -370,8 +326,9 @@ export const runPinnedWorktreeEvolutionCheck = async ({
         throw new Error("Use only holdout cases for evolution checks: " + caseName);
       const { benchmarkId, provenance } = JSON.parse(readFileSync(join(trial.dir, "benchmark.json"), "utf8"));
       const { protocolDigest } = JSON.parse(readFileSync(join(trial.dir, "experiment.json"), "utf8"));
+      const {study,coverageHash,splitHash,claimPolicy,enrollment}=provenance;
       const plan = JSON.parse(readFileSync(join(trial.dir, "routing.json"), "utf8"));
-      if (sha256(JSON.stringify({ benchmarkId, identity, plan, protocolDigest })) !== provenance.experimentDigest)
+      if (sha256(JSON.stringify({ benchmarkId, identity, plan, protocolDigest, provenance:{study,coverageHash,splitHash,claimPolicy,enrollment} })) !== provenance.experimentDigest)
         throw new Error("Baseline routing plan or dossier changed for " + caseName);
       if (identity.contentSha256 !== contentSha256)
         throw new Error("Baseline dossier differs from the graded benchmark for " + caseName);
@@ -384,8 +341,8 @@ export const runPinnedWorktreeEvolutionCheck = async ({
     });
   }
 
-  const disposable = keepOnReject ? undefined : disposableRevision(absRoot, candRoot);
-  const generated = new Map<string, number>();
+  if(process.env.COUNCIL_REVIEWED_CANDIDATE!==candRoot)
+    throw new Error("Review candidate code first. Set COUNCIL_REVIEWED_CANDIDATE to its absolute real path only inside a disposable evaluation environment.");
   const candNodeModules = join(candRoot, "node_modules");
   let linkInode: number | undefined;
   const unlinkDependencies = () => {
@@ -417,18 +374,6 @@ export const runPinnedWorktreeEvolutionCheck = async ({
     let actionTaken: EvolutionAction;
     if (verdict === "REJECT") {
       actionTaken = "kept_rejected_for_inspection";
-      if (disposable && realpathSync(candRoot) === candRoot) {
-        // Only drop outputs created by this invocation, never clean or reset the checkout.
-        for (const [dir, inode] of generated) {
-          if (lstatSync(dir, { throwIfNoEntry: false })?.ino === inode && realpathSync(dir) === dir)
-            rmSync(dir, { recursive: true });
-        }
-        if (disposableRevision(absRoot, candRoot) === disposable) {
-          const removal = spawnSync("git", ["-C", absRoot, "worktree", "remove", candRoot], { encoding: "utf8" });
-          if (removal.status === 0) actionTaken = "removed_git_worktree";
-          else reasons.push("Git declined worktree removal. Inspect the candidate manually.");
-        }
-      }
     } else if (verdict === "SHIP") {
       actionTaken = "staged_for_human_review";
     } else {
@@ -486,7 +431,6 @@ export const runPinnedWorktreeEvolutionCheck = async ({
     for (const item of plannedDossiers) {
       const candCaseDir = join(candCasesRoot, item.caseName);
       stageCleanCaseFromBaselineTrial(item.trials[0].dir, candCaseDir);
-      generated.set(candCaseDir, lstatSync(candCaseDir).ino);
 
       const benchRoot = join(candCaseDir, "benchmarks");
       for (let r = 0; r < repeats; r++) {

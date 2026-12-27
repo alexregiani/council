@@ -1,0 +1,36 @@
+{
+  "workers": 4,
+  "callsPerWorker": 50,
+  "runs": [
+    {
+      "shared": false,
+      "calls": 200,
+      "errors": {}
+    },
+    {
+      "shared": true,
+      "calls": 200,
+      "errors": {}
+    },
+    {
+      "shared": true,
+      "calls": 200,
+      "errors": {}
+    },
+    {
+      "shared": false,
+      "calls": 200,
+      "errors": {}
+    },
+    {
+      "shared": false,
+      "calls": 200,
+      "errors": {}
+    },
+    {
+      "shared": true,
+      "calls": 200,
+      "errors": {}
+    }
+  ]
+}

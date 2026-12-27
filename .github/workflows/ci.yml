@@ -11,17 +11,26 @@ permissions:
 
 jobs:
   verify:
-    name: Typecheck & Test (${{ matrix.os }})
+    name: Typecheck & Test (${{ matrix.os }}, Node ${{ matrix.node }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        node: ["22.18.0", "26"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          node-version: "22"
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ matrix.node }}
           cache: "npm"
       - run: npm ci
       - run: npm test
+      - name: Run the offline safety checks
+        run: node audits/2026-12-26/verify.mjs
+      - name: Check workspace contention
+        run: |
+          node audits/2026-12-26/workspace-check.mjs > "$RUNNER_TEMP/contended.json"
+          node -e 'const {runs}=require(process.argv[1]); if(runs.length!==6 || runs.some(r=>r.calls!==200 || Object.keys(r.errors).length)) process.exit(1)' "$RUNNER_TEMP/contended.json"

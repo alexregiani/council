@@ -1,6 +1,6 @@
 // Local policy. The T3 host can raise floors using its understanding of the task.
 // No extra provider call, no price guesses, and no model changes on an existing thread.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, sep } from "node:path";
 import { dossierFilesIn } from "./intake.ts";
 import { allowedTiers, evaluate, MIN_CASES, readObservations, segmentFor, TIERS, type Evidence, type Tier } from "./learning.ts";
@@ -49,8 +49,25 @@ export function validateRouting(options: RoutingOptions, roster: Roster) {
 }
 
 const sensitive = /\b(contracts?|contractual|agreements?|statement[s]? of work|terms and conditions|redlin(es?|ing)|sow|dpa|eula|w-?2|1099|guarant(?:ee|y|or)s?|guaranties|collateral|pledge[ds]?|co-?sign\w*|personal surety|mortgage|lien|debt|borrow\w*|loan[s]?|aval(?:ista)?s?|fiador(?:es)?|garantia[s]?|hipoteca[s]?|prenda|penhor|caucao|divida[s]?|deuda[s]?|vat|irs|withholding|taxation|taxable|fiscal|iva|tributari[oa]s?|convenios?|acuerdos?|acordos?|legal|liability|indemnif\w*|indemnity|nda|msa|lawsuit|tax(es)?|payroll|accounting|financial|audit|payments?|invoices?|gaap|ifrs|forensic|balance sheet|bank transfer|wire transfer|compliance|liquidation|liabilities|refunds?|litigator|indemnizacion|personal data|datos personales|dados pessoais|medical|safety|security|authentication|authorization|credentials?|privacy|gdpr|production|irreversible|data loss|contratos?|impuestos?|impostos?|contabilidad|contabilidade|financier[oa]s?|financeir[oa]s?|seguridad|seguranca|produccion|producao|nomina|pagos?|pagamentos?)\b/i;
-const consequential = /\b(approve|sign off|sign-off|signing|sign|authorize|go[ -]live|deploy|release to|final decision|final approval|binding|submit to|firmar|aprobar|assinar|aprovar|autorizar)\b/i;
+const consequential = /\b(approve|sign off|sign-off|signing|sign(?! (?:at|on|for|in|outside|near)\b)|authorize|go[ -]live|deploy|release to|final decision|final approval|binding|submit to|firmar|aprobar|assinar|aprovar|autorizar)\b/i;
 const complex = /\b(distributed systems?|architecture|architectural|root cause|concurrency|migrations?|multi[ -]step|multi[ -]jurisdiction|reconcil\w*|trade[ -]?offs?|formal proof|arquitectura|arquitetura|migracion|migracao|conciliar)\b/i;
+// Action, authority and exposure are distinct from the effort required to phrase the answer.
+const consequentialAction = /\b(?:wire|remit|transfer(?:ir)?|transfiere|transfiera|transfira|transfere|debit|deposit|payee|beneficiari[oa]|payroll|bank account|new recipient|ad spend|daily budget|lifetime budget|spending limit|start spending|presupuesto diario|orcamento diario|verba diaria|move (?:usd |eur )?[$€£]?\d+|spend (?:usd |eur )?[$€£]?\d+|(?:fire|dismiss|terminate|lay off|despedir|demitir) (?:all |our |the |an? )?(?:staff|employees?|workers?|personal|funcionarios?|empleados?)|eviction|immigration|medication|prescription|dosage|dose|diagnosis)\b/i;
+const destructive = /\b(?:delete|destroy|erase|purge|wipe|drop|remove|borrar|eliminar|apagar|excluir)\b[^\n.]{0,110}\b(?:only|all|backup|customer|database|data|ledger|datos|dados|registros|copia|respaldo|permanently)\b/i;
+
+export function parseExposure(raw: string) {
+  const p = JSON.parse(raw);
+  if (!p || !["none","draft","recommend","execute","unknown"].includes(p.authority) ||
+      !["none","external","unknown"].includes(p.recipient) || typeof p.reversible!=="boolean" ||
+      !(p.maxExposureMinor===null || (Number.isSafeInteger(p.maxExposureMinor) && p.maxExposureMinor>=0)) ||
+      !/^[A-Z]{3}$/.test(p.currency) || !Array.isArray(p.actions) ||
+      p.actions.some((s:unknown)=>typeof s!=="string" || !/^[a-z_-]+$/.test(s)) ||
+      ![p.language,p.jurisdiction].every(s=>typeof s==="string" && s.trim()))
+    throw new Error("Invalid risk.json. Use the documented exposure, scope and authority fields.");
+  return {authority:p.authority,recipient:p.recipient,reversible:p.reversible,maxExposureMinor:p.maxExposureMinor,
+    currency:p.currency, actions:p.actions as string[], language:p.language,jurisdiction:p.jurisdiction};
+}
+
 const routine = /\b(brainstorm\w*|summari[sz]e|rewrite|rephrase|proofread|typos?|format(ting)?|translate|headlines?|taglines?|names?|ideas|resumir|traducir|traduzir|reescribir|titulos?|ideias)\b/i;
 const normalize = (s: string) => s.normalize("NFD").replace(/\p{M}/gu, "").replaceAll("_", " ").toLowerCase();
 
@@ -68,7 +85,10 @@ export function routeModels(roster: Roster, dossier: string, options: RoutingOpt
     !(f.endsWith(".md") && originals.has(f.slice("files/".length, -3))));
   const sourceCount = originals.size + plain.length;
   let chars = brief.length;
+  const policyFile = join(dossier,"risk.json");
+  const exposure = existsSync(policyFile) ? parseExposure(readFileSync(policyFile,"utf8")) : undefined;
   let sensitiveSource = false;
+  let complexSource = false;
   const commitments = /\b(commit(?:ment|ting)?s?|undertak(?:e|ing)|obligat\w*|promis(?:e|ing)|on the hook|back (?:a|the|their) (?:deal|venture)|compromis[os]+|compromissos?|obligaciones?|obrigaco?es?)\b/i;
   let ambiguous = commitments.test(brief);
   for (const path of files) {
@@ -78,7 +98,9 @@ export function routeModels(roster: Roster, dossier: string, options: RoutingOpt
     chars += text.length;
     const content = normalize(/\.(xlsx?|xlsm|ods)\.md$/i.test(path)
       ? text.replace(/^\| \d+ \|/gm, "|") : text);
-    if (sensitive.test(content) || consequential.test(content)) sensitiveSource = true;
+    if (sensitive.test(content) || consequential.test(content) || consequentialAction.test(content) || destructive.test(content))
+      sensitiveSource = true;
+    if (complex.test(content)) complexSource = true;
     if (commitments.test(content)) ambiguous = true;
   }
   const reasons: string[] = [];
@@ -91,13 +113,26 @@ export function routeModels(roster: Roster, dossier: string, options: RoutingOpt
   if (["lawyers", "accountants", "cross-border", "rescue", "devops", "proposal", "self-improve"].includes(preset))
     floor("risk", "high", preset + " preset");
   if (/^journal format:/m.test(brief)) floor("risk", "high", "financial journal");
-  if (sensitive.test(brief) || sensitiveSource) floor("risk", "high", "sensitive task or source");
-  const requiresClassification = ambiguous && scores.risk !== "high" && options.risk === undefined;
+  const marketingBrief=brief.replace(/\b(?:poster|tickets?|headlines?|theatre|theater|review|film|music|performance)\b[^\n.]{0,35}\bproduction of\b/gi,match=>match.replace(/production of/i,"performance of"));
+  if (sensitive.test(marketingBrief) || sensitiveSource) floor("risk", "high", "sensitive task or source");
+  if (consequentialAction.test(brief) || destructive.test(brief)) {
+    floor("risk","high","material action or irreversible effect");
+    if (!routine.test(brief)) floor("responsibility","high","execution requested");
+  }
+  if (exposure) {
+    if (exposure.actions.length || !exposure.reversible || exposure.maxExposureMinor!==0)
+      floor("risk","high","declared exposure");
+    if (exposure.authority==="execute" || exposure.authority==="unknown")
+      floor("responsibility","high","execution authority");
+    if (exposure.recipient!=="none") floor("responsibility","medium","external recipient");
+  }
+  const unknown = exposure && (exposure.maxExposureMinor===null || exposure.authority==="unknown" || exposure.recipient==="unknown");
+  const requiresClassification = !!unknown || (ambiguous && scores.risk !== "high" && options.risk === undefined);
   if (requiresClassification) floor("risk", "high", "ambiguous commitment, supply a human risk assessment");
   if (consequential.test(brief)) floor("responsibility", "high", "approval or execution");
   if (/\b(client[ -]facing|publish|send to|public|customer[ -]facing|publicar|enviar)\b/.test(brief))
     floor("responsibility", "medium", "external audience");
-  if (complex.test(brief)) floor("difficulty", "high", "complex reasoning");
+  if (complex.test(brief) || complexSource) floor("difficulty", "high", "complex reasoning");
   if (chars >= 40000 || sourceCount >= 12 || context.shard) floor("difficulty", "high", "large or sharded dossier");
   else if (chars >= 4000 || sourceCount || context.web) floor("difficulty", "medium", "source material or research");
   if (["implementation", "strategy", "consistency", "ai-workflow", "discovery"].includes(preset))

@@ -10,6 +10,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import {limitKind, resetTime} from "./availability.ts";
 import * as briefs from "./briefs.ts";
 import {
   assertHarnessWalls,
@@ -17,9 +18,11 @@ import {
   initStageHarness,
   materializeVerificationProbe,
   probePathFor,
+  resolveSandboxDir,
   withVerificationProbeBrief,
   writeReadOnlyStagedPaper,
 } from "./harness.ts";
+import {schemaViolation} from "./schema.ts";
 import { sha256 } from "./intake.ts";
 import { ask as askT3, type Schema, type Submission } from "./t3.ts";
 import { inferModelFamily, TelemetryRecorder } from "./telemetry.ts";
@@ -119,7 +122,9 @@ export const loadOrCreateState = (
   mkdirSync(join(dir, "steps"), { recursive: true });
   const file = statePathOf(dir);
   if (existsSync(file)) {
-    return JSON.parse(readFileSync(file, "utf8")) as RunnerState;
+    const {digest,...saved}=JSON.parse(readFileSync(file,"utf8"));
+    if(digest!==sha256(JSON.stringify(saved))) throw new Error("Missing or changed contributor history. Start a new run.");
+    return saved as RunnerState;
   }
   const created: RunnerState = {
     aliasSeed: seeds?.aliasSeed ?? randomUUID(),
@@ -127,19 +132,19 @@ export const loadOrCreateState = (
     slots: seats.map((s) => ({ originalSeatId: s.id, activeSeatId: s.id })),
     triedBackups: [],
   };
-  writeAtomic(file, JSON.stringify(created, null, 2));
+  saveStateAtomic(dir,created);
   return created;
 };
 
 export const saveStateAtomic = (dir: string, state: RunnerState): void => {
   mkdirSync(join(dir, "steps"), { recursive: true });
-  writeAtomic(statePathOf(dir), JSON.stringify(state, null, 2));
+  const digest=sha256(JSON.stringify(state));
+  writeAtomic(statePathOf(dir), JSON.stringify({...state,digest}, null, 2));
 };
 
 /**
  * Stage a clean isolated temp directory containing ONLY the OS-locked read-only `dossier/`,
- * read-only `papers/`, and isolated `scratch/`, preventing any seat from modifying shared inputs
- * or reading `steps/*.json` or earlier benchmark runs in `cases/<case>/runs/`.
+ * read-only `papers/` and private `scratch/`. OS isolation requires a restricted worker.
  */
 export const prepareIsolatedStage = (runDir: string): string => {
   const stageDir = mkdtempSync(join(tmpdir(), "council-stage-"));
@@ -170,28 +175,31 @@ export const createCliTools = ({
   recorder?: TelemetryRecorder;
 }): Tools => {
   const { dir, title } = run;
+  resolveSandboxDir(root);
   for (const folder of ["steps", "papers"]) mkdirSync(join(dir, folder), { recursive: true });
   if (run.stageDir) initStageHarness(run.stageDir);
   const kept = (step: string) => join(dir, "steps", `${step}.json`);
   const telemetry = recorder ?? new TelemetryRecorder(dir, join(dir, "dossier"), writeAtomic);
 
-  const checkWalls = () =>
+  const checkWalls = (stageDir=run.stageDir) =>
     assertHarnessWalls({
       root,
       runDir: dir,
-      stageDir: run.stageDir,
+      stageDir,
       contextId: run.contextId,
       expectedIdentity: run.dossierIdentity,
     });
 
   // Paths change between invocations. The actual brief, schema, assignment and cited
   // paper contents must not. Pin the response too, so an edited cached filing is rejected.
+  const protocol = sha256(JSON.stringify([join(import.meta.dirname,"../bin/council.ts"), ...readdirSync(import.meta.dirname)
+    .filter(n => n.endsWith(".ts")).sort().map(n => join(import.meta.dirname,n))].map(p=>sha256(readFileSync(p)))));
   const stepBinding = (seat: Seat, brief: string, schema: Schema, thread?: string) => {
-    if (!run.experimentDigest) return;
+
     const normalized = run.stageDir ? brief.replaceAll(run.stageDir, "<stage>") : brief;
     const papers = readdirSync(join(dir, "papers")).sort().filter(p => normalized.includes("/papers/" + p))
       .map(p => [p, sha256(readFileSync(join(dir, "papers", p)))]);
-    return sha256(JSON.stringify([run.experimentDigest, seat, normalized, schema, thread, papers]));
+    return sha256(JSON.stringify([protocol, run.experimentDigest, run.id, run.dossierIdentity, state.aliasSeed, state.roleSeed, seat, normalized, schema, thread, papers]));
   };
   const saveAnswer = (step: string, response: Submission<unknown>, binding?: string) => {
     const data = binding ? { ...response, binding, responseDigest: sha256(JSON.stringify(response)) } : response;
@@ -202,17 +210,39 @@ export const createCliTools = ({
     if ("failed" in response) throw new Error(response.failed);
     if (binding && (saved !== binding || responseDigest !== sha256(JSON.stringify(response))))
       throw new Error(`Checkpoint mismatch for ${step}. Start a new experiment.`);
-    restored.add(response.thread);
     return response as Submission<A>;
   };
 
-  // Restored conversations may reference a staging directory removed on the previous exit.
-  const restored = new Set<string>();
-  const refreshScope = (brief: string, thread?: string) => {
-    if (!thread || !restored.delete(thread) || !run.stageDir) return brief;
-    return brief + "\n\nThis run resumed. The same locked dossier is now at `" + join(run.stageDir, "dossier") +
-      "`. Use the current paths instead of any earlier temporary paths.";
+  // Stage a fresh view per logical step. Opaque names alone do not hide another
+  // seat's ratings if the worker can enumerate the other papers.
+  const privateView = (step:string, brief:string, thread?:string) => {
+    if (!run.stageDir) return { brief, probe:undefined, stage:undefined, close:checkWalls };
+    const stage = prepareIsolatedStage(dir);
+    try {
+      for (const paper of readdirSync(join(run.stageDir,"papers"))) {
+        const file=join(run.stageDir,"papers",paper);
+        if (brief.includes(file)) writeReadOnlyStagedPaper(stage,paper,readFileSync(file,"utf8"),writeAtomic);
+      }
+      const probe=materializeVerificationProbe(stage,state.aliasSeed,step);
+      checkWalls(stage);
+      const close=()=>{
+        try {
+          const receipts=join(dir,"steps","receipts");
+          mkdirSync(receipts,{recursive:true});
+          probe.readReceipts(join(receipts,step+"-"+randomUUID()+".jsonl"));
+          checkWalls(stage);
+          checkWalls();
+        } finally {cleanupIsolatedStage(stage);}
+      };
+      brief=brief.replaceAll(run.stageDir,stage);
+      if(thread) brief+="\n\nThe same locked dossier is now at `"+join(stage,"dossier")+"`. Use only current paths.";
+      return {brief,probe,stage,close};
+    } catch(error) {cleanupIsolatedStage(stage);throw error;}
   };
+
+  const turnContext=(step:string,binding:string,stage?:string)=>({
+    dir,stage,step,binding,web:run.web,protected:highStakes(run)||!!run.claimPolicy||!!run.experimentDigest||run.preset==="self-improve"
+  });
 
   const askDirect = async <A>(
     step: string,
@@ -225,17 +255,24 @@ export const createCliTools = ({
       brief = withVerificationProbeBrief(brief, run.stageDir, probePathFor(run.stageDir, state.aliasSeed, step));
     }
     const binding = stepBinding(seat, brief, schema, thread);
-    if (existsSync(kept(step))) return restore<A>(step, binding);
     checkWalls();
-    const probe = run.stageDir ? materializeVerificationProbe(run.stageDir, state.aliasSeed, step) : undefined;
-    brief = refreshScope(brief, thread);
+    if (existsSync(kept(step))) {
+      const answer=restore<A>(step,binding);
+      if(schemaViolation(schema,answer.value)) throw new Error("Invalid saved filing for "+step);
+      return answer;
+    }
+    const view=privateView(step,brief,thread);
+    const {probe}=view;
+    brief=view.brief;
     note(`${step} starts`);
     const began = Date.now();
     try {
-      const submission = await askT3<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread, telemetry.dispatch(step, seat));
-      checkWalls();
+      const submission = await askT3<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread, telemetry.dispatch(step, seat), turnContext(step,binding,view.stage));
+      checkWalls(view.stage);
       const receipts = probe?.readReceipts() ?? { executions: 0, failures: 0 };
       const ended = Date.now();
+      const invalid=schemaViolation(schema,submission.value);
+      if(invalid) throw new Error(invalid);
       const serialized = JSON.stringify(submission.value ?? "");
       telemetry.record({
         step,
@@ -278,7 +315,7 @@ export const createCliTools = ({
       });
       note(`${step} failed: ${(error as Error).message}`);
       throw error;
-    }
+    } finally { view.close(); }
   };
 
   /** Validate-before-save: rejected attempts are logged only; canonical `steps/<step>.json` is written only when valid. */
@@ -294,10 +331,15 @@ export const createCliTools = ({
       brief = withVerificationProbeBrief(brief, run.stageDir, probePathFor(run.stageDir, state.aliasSeed, step));
     }
     const binding = stepBinding(seat, brief, schema, thread);
-    if (existsSync(kept(step))) return restore<A>(step, binding);
     checkWalls();
-    const probe = run.stageDir ? materializeVerificationProbe(run.stageDir, state.aliasSeed, step) : undefined;
-    brief = refreshScope(brief, thread);
+    if (existsSync(kept(step))) {
+      const cached = restore<A>(step, binding);
+      if (schemaViolation(schema,cached.value) || flaw(cached.value)) throw new Error("Invalid saved filing for " + step + ". Start a new run.");
+      return cached;
+    }
+    const view=privateView(step,brief,thread);
+    const {probe}=view;
+    brief=view.brief;
     note(`${step} starts`);
     const began = Date.now();
     let attempts = 1;
@@ -308,13 +350,13 @@ export const createCliTools = ({
     let secondOutChars = 0;
     let secondOutBytes = 0;
     try {
-      const first = await askT3<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread, telemetry.dispatch(step, seat));
-      checkWalls();
+      const first = await askT3<A>(root, `${seat.name} · ${title}`, seat, brief, schema, thread, telemetry.dispatch(step, seat), turnContext(step,binding,view.stage));
+      checkWalls(view.stage);
       lastThreadId = first.thread;
       const firstSerialized = JSON.stringify(first.value ?? "");
       firstOutChars = firstSerialized.length;
       firstOutBytes = Buffer.byteLength(firstSerialized, "utf8");
-      const problem = flaw(first.value);
+      const problem = schemaViolation(schema,first.value) ?? flaw(first.value);
       if (problem === null) {
         const receipts = probe?.readReceipts() ?? { executions: 0, failures: 0 };
         const ended = Date.now();
@@ -340,6 +382,7 @@ export const createCliTools = ({
         return first;
       }
       note(`${step} rejected (${problem}); retrying once`);
+      const discarded=probe?.readReceipts() ?? {executions:0, failures:0};
       attempts = 2;
       retryBriefUsed = briefs.again(problem);
       const second = await askT3<A>(
@@ -349,19 +392,21 @@ export const createCliTools = ({
         retryBriefUsed,
         schema,
         first.thread,
-        telemetry.dispatch(step, seat, true),
+        telemetry.dispatch(step, seat, true), turnContext(step,binding,view.stage),
       );
-      checkWalls();
+      checkWalls(view.stage);
       lastThreadId = second.thread;
       const secondSerialized = JSON.stringify(second.value ?? "");
       secondOutChars = secondSerialized.length;
       secondOutBytes = Buffer.byteLength(secondSerialized, "utf8");
-      const still = flaw(second.value);
+      const still = schemaViolation(schema,second.value) ?? flaw(second.value);
       if (still !== null) {
         note(`${step} rejected twice (${still})`);
         throw new Error(still);
       }
       const receipts = probe?.readReceipts() ?? { executions: 0, failures: 0 };
+      receipts.executions=Math.max(0,receipts.executions-discarded.executions);
+      receipts.failures=Math.max(0,receipts.failures-discarded.failures);
       const ended = Date.now();
       telemetry.record({
         step,
@@ -410,7 +455,7 @@ export const createCliTools = ({
       });
       note(`${step} failed: ${(error as Error).message}`);
       throw error;
-    }
+    } finally { view.close(); }
   };
 
   const drop = (step: string, reason: string) => writeAtomic(kept(step), JSON.stringify({ failed: reason }));
@@ -514,6 +559,8 @@ export const createSessionRunner = (
   const absent: { seat: string; reason: string }[] = [];
   const replaced: SeatReplacement[] = [];
   const threads: Record<string, string> = {};
+  const contributors = new Set([...(state.contributors??[]),...state.slots.map(s=>s.originalSeatId)]);
+  const attempted = new Set<string>();
 
   // Reapply any persisted Round-1 slot substitutions on resume so roles and slot order stay identical.
   for (const slot of state.slots) {
@@ -564,11 +611,15 @@ export const createSessionRunner = (
   const claimNextBackup = (slotIdx: number, reason: string): Seat | undefined => {
     const occupied = new Set(state.slots.map((s) => s.activeSeatId));
     for (const candidate of run.fallbacks ?? []) {
-      if (state.triedBackups.includes(candidate.id)) continue;
+      if (attempted.has(candidate.id)) continue;
+      const retryAt = state.retryableBackups?.[candidate.id];
+      if (state.triedBackups.includes(candidate.id) && (!retryAt || retryAt > Date.now())) continue;
       if (occupied.has(candidate.id)) continue;
       const original = allSeatsById.get(state.slots[slotIdx].originalSeatId)!;
       if (preserveFamily(run) && !equivalentBackup(original, candidate)) continue;
-      state.triedBackups.push(candidate.id);
+      attempted.add(candidate.id);
+      if (state.retryableBackups) delete state.retryableBackups[candidate.id];
+      if (!state.triedBackups.includes(candidate.id)) state.triedBackups.push(candidate.id);
       const slot = state.slots[slotIdx];
       slot.activeSeatId = candidate.id;
       slot.replacedReason = reason;
@@ -630,6 +681,9 @@ export const createSessionRunner = (
                 });
                 resolved = true;
               } catch (backupErr) {
+                const reason = (backupErr as Error).message;
+                if (["quota","rate"].includes(limitKind(reason) ?? ""))
+                  (state.retryableBackups ??= {})[backup.id] = resetTime(reason,Date.now()) ?? Date.now()+3600000;
                 gone.push({ seat: backup.id, reason: (backupErr as Error).message });
               }
             }
@@ -644,6 +698,9 @@ export const createSessionRunner = (
       }),
     );
 
+    for (const id of Object.keys(given)) contributors.add(id);
+    state.contributors = [...contributors].sort();
+    persistState();
     // Wait for every sibling to checkpoint first. Never cache a required failure as a permanent drop.
     if (unfilled.length && requireAll(run)) {
       throw new Error(`Required reviewers unavailable in ${name}: ${gone.map(g => g.seat + " — " + g.reason).join(" | ")}`);
@@ -692,7 +749,10 @@ export const createSessionRunner = (
   }): Promise<{ seat: Seat; value: A }> => {
     const activeInstances = new Set(seats.map((s) => s.instance));
     const activeModels = new Set(seats.map((s) => s.model));
-    const activeSeatIds = new Set(seats.map((s) => s.id));
+    const history = [...contributors].map(id=>allSeatsById.get(id)).filter((s):s is Seat=>!!s);
+    const eligibleBackup = (candidate:Seat) => !history.some(c=> c.id===candidate.id ||
+      c.instance===candidate.instance || c.model===candidate.model ||
+      (inferModelFamily(c)!=="other" && inferModelFamily(c)===inferModelFamily(candidate)));
 
     // If a previous run already failed over to an effective arbiter, start with that exact seat.
     const orderedCandidates: Seat[] = [];
@@ -705,7 +765,7 @@ export const createSessionRunner = (
     if (run.failover && run.fallbacks) {
       const backups = run.fallbacks
         .filter((f) => !preserveFamily(run) || equivalentBackup(primaryArbiter, f))
-        .filter((f) => !activeSeatIds.has(f.id) && !orderedCandidates.some((c) => c.id === f.id))
+        .filter((f) => eligibleBackup(f) && !orderedCandidates.some((c) => c.id === f.id))
         .sort((a, b) => {
           const score = (s: Seat) =>
             (activeModels.has(s.model) ? 2 : 0) + (activeInstances.has(s.instance) ? 1 : 0);
@@ -716,6 +776,7 @@ export const createSessionRunner = (
 
     let lastError: unknown;
     for (const candidate of orderedCandidates) {
+      if ((candidate.id !== primaryArbiter.id || preserveFamily(run)) && !eligibleBackup(candidate)) continue;
       state.effectiveArbiterId = candidate.id;
       persistState();
       try {

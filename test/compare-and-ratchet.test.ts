@@ -4,9 +4,10 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { compareExperimentSuites, exactMcNemarP } from "../lib/compare.ts";
+import { compareExperimentSuites, exactMcNemarP, stageSanitizedSelfImproveMetrics } from "../lib/compare.ts";
 import { unlockWritableTree } from "../lib/harness.ts";
 import { sha256 } from "../lib/intake.ts";
+import { dossierIdentity as testDossierIdentity } from "../lib/intake.ts";
 import { gradeTrial } from "../lib/outcomes.ts";
 
 const project = dirname(import.meta.dirname);
@@ -46,6 +47,13 @@ const createSealedGradedBenchmark = ({
     JSON.stringify([{ state: "completed", at: startedAtIso, reason: "" }], null, 2),
   );
 
+  const dossier = join(dir,"dossier");
+  mkdirSync(dossier,{recursive:true});
+  writeFileSync(join(dossier,"INDEX.md"),"Fixture");
+  writeFileSync(join(dossier,"fixture.md"),dossierHash);
+  if (!existsSync(join(dossier,"case.md"))) writeFileSync(join(dossier,"case.md"),"# Control");
+  const identity=testDossierIdentity(dossier);
+  writeFileSync(join(dir,"coverage.json"),JSON.stringify({...identity,warnings:[],attachments:[]}));
   const contendersMeta = [
     { id: "solo-gpt", method: "solo" as const, answer: `Solo answer for ${dossierHash}` },
     { id: "adversarial-tribunal", method: "tribunal" as const, answer: `Tribunal answer for ${dossierHash}` },
@@ -103,13 +111,12 @@ const createSealedGradedBenchmark = ({
       warnings: [],
     },
     provenance: {
-      contentSha256: dossierHash,
-      indexSha256: sha256(`idx-${dossierHash}`),
+      ...identity,
       experimentDigest,
       attempts: [startedAtIso],
     },
     contenders: contendersMeta.map((c) => ({
-      contenderId: c.id,
+      contenderId: c.id, eligibility:"eligible",
       label: c.id,
       method: c.method,
       rawMeanScore: c.method === "tribunal" ? 88 : 74,
@@ -217,12 +224,12 @@ test("compareExperimentSuites enforces N>=8 holdout minimum, asymmetric regressi
   assert.equal(bloatedCmp.verdict, "REJECT");
   assert.match(bloatedCmp.reasons.join(" "), /Anti-bloat gate failed/);
 
-  // 4. Simplification win: flat 8/8 accuracy with -25% tokens & -30% wall-clock earns SHIP
+  // 4. Simplification win: flat 8/8 accuracy with -25% tokens & -30% wall-clock is exploratory
   const leanCmp = compareExperimentSuites(base8, candLean);
-  assert.equal(leanCmp.verdict, "SHIP");
-  assert.match(leanCmp.reasons.join(" "), /Simplification win/);
+  assert.equal(leanCmp.verdict, "INCONCLUSIVE");
+  assert.match(leanCmp.reasons.join(" "), /Register a study/);
 
-  // 5. Quality win on N = 8 (+3/-0) earns SHIP; adding a later retry on a failed baseline case cannot erase the original miss;
+  // 5. Quality win on N = 8 (+3/-0) is exploratory; adding a later retry on a failed baseline case cannot erase the original miss;
   //    and dropping a 9th baseline dossier in candidate triggers attritionMismatch -> INCONCLUSIVE!
   const baseWeak8 = join(tmp, "base-weak-8");
   for (let i = 0; i < 8; i++) {
@@ -245,7 +252,7 @@ test("compareExperimentSuites enforces N>=8 holdout minimum, asymmetric regressi
   });
 
   const qualityWin = compareExperimentSuites(baseWeak8, candLean);
-  assert.equal(qualityWin.verdict, "SHIP");
+  assert.equal(qualityWin.verdict, "INCONCLUSIVE");
   assert.equal(qualityWin.accuracy.baseline.correct, 5);
   assert.equal(qualityWin.accuracy.candidate.correct, 8);
   assert.equal(qualityWin.accuracy.discordant.gained, 3);
@@ -266,7 +273,7 @@ test("compareExperimentSuites enforces N>=8 holdout minimum, asymmetric regressi
     baseContender: "solo-gpt",
     candContender: "adversarial-tribunal",
   });
-  assert.equal(soloVsTribunal.verdict, "SHIP");
+  assert.equal(soloVsTribunal.verdict, "INCONCLUSIVE");
   assert.equal(soloVsTribunal.accuracy.baseline.correct, 2);
   assert.equal(soloVsTribunal.accuracy.candidate.correct, 5);
 
@@ -312,6 +319,7 @@ test("CLI council compare gates exit codes and council self-improve stages RESEA
     join(secretCaseDir, "case.md"),
     `# Confidential ${secretProject}\n\nAcquire ${secretTarget} for $${secretPrice} cash.\n`,
   );
+  writeFileSync(join(secretCaseDir, "eval-split.json"), JSON.stringify({ split:"dev", public:false }));
   createSealedGradedBenchmark({
     parentDir: join(secretCaseDir, "benchmarks"),
     stamp: secretStamp,
@@ -336,15 +344,15 @@ test("CLI council compare gates exit codes and council self-improve stages RESEA
   });
   writeFileSync(join(held, "eval-split.json"), JSON.stringify({ split: "holdout" }));
 
-  // 1. Verify self-improve --dry-run stages RESEARCH.md and sanitized metrics/ with ZERO client identifiers
+  // 1. Preview must be pure. Check live metrics staging separately for identifiers.
   const dry = runCli("self-improve", "--dry-run");
   assert.equal(dry.status, 0, dry.stderr);
-  const dryJson = JSON.parse(dry.stdout) as { copiedSources: string[] };
-  assert.ok(dryJson.copiedSources.includes("RESEARCH.md"));
-  assert.ok(dryJson.copiedSources.includes("metrics"));
-
-  const stagedSources = join(root, "cases", "self-improve", "sources");
-  assert.ok(existsSync(join(stagedSources, "RESEARCH.md")));
+  const dryJson = JSON.parse(dry.stdout);
+  assert.ok(dryJson.sources.includes("RESEARCH.md"));
+  assert.ok(!existsSync(join(root,"cases","self-improve")));
+  const stagedSources = join(root, "isolated-snapshot");
+  mkdirSync(stagedSources);
+  assert.ok(stageSanitizedSelfImproveMetrics(root, stagedSources));
   assert.ok(existsSync(join(stagedSources, "metrics", "diagnostics-summary.json")));
   const summary = JSON.parse(readFileSync(join(stagedSources, "metrics", "diagnostics-summary.json"), "utf8"));
   assert.equal(summary.completedRuns.gradedBenchmarks, 1);
@@ -360,11 +368,11 @@ test("CLI council compare gates exit codes and council self-improve stages RESEA
     }
     return acc;
   };
-  const snapshotText = readAllText(join(root, "cases", "self-improve"));
+  const snapshotText = readAllText(stagedSources);
   for (const forbidden of [secretCaseName, secretProject, secretTarget, secretPrice, secretStamp, secretBytes]) {
     assert.ok(!snapshotText.includes(forbidden), `Private identifier leaked into self-improve snapshot: ${forbidden}`);
   }
-  assert.match(readFileSync(join(root, "cases", "self-improve", "case.md"), "utf8"), /Mandatory Anti-Bloat Subtraction/);
+  assert.ok(!existsSync(join(root,"cases","self-improve")));
 
   // 2. Verify CLI `council compare` exit code 0 on INCONCLUSIVE/SHIP and exit code 1 on REJECT
   const regressedSuite = join(root, "regressed-eval");

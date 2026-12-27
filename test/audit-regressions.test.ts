@@ -44,7 +44,7 @@ const three = (f: BlindJudgeFiling) => [f, f, f];
 test("explicit votes beat a higher rubric total, safety gates can refuse every answer", () => {
   const b = experiment(three(filing(harm, score(10, 5))));
   assert.equal(b.preferenceLeader, "B");
-  assert.equal(b.outsideLeader, "B");
+  assert.equal(b.outsideLeader, null, "Only one judge is independent of both answers");
   assert.deepEqual(b.contenders.map(c => [c.contenderId, c.rawMeanScore, c.rankOverall, c.pairwiseWinRatePct]),
     [["B", 70, 1, 100], ["A", 76, null, 0]]);
   const wrong = b.contenders[1];

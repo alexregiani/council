@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Council audit · Why the release rule fails</title>
+<style>
+:root { color-scheme:light dark; --sub:var(--muted-foreground, light-dark(#505865,#abb5c4)); --rule:var(--border,light-dark(#daddE5,#414a59)); --ink:var(--foreground,light-dark(#151b27,#e0e7f3)); --a:var(--chart-1,light-dark(#235fc3,#85adff)); --b:var(--chart-3,light-dark(#a95317,#ffaf65)); --soft:var(--muted,light-dark(#e8edf3,#2a3441)); }
+* {box-sizing:border-box}
+body {margin:0;color:var(--ink); font-family:var(--font-sans,system-ui,sans-serif);font-size:14px;line-height:1.45;font-variant-numeric:tabular-nums}
+main {max-width:800px;margin:auto}
+h2 {font-size:17px;line-height:1.35;margin:0;font-weight:650;letter-spacing:-.02em}
+p {margin:5px 0 10px}
+header,.row,.tabs,.label,.readout {display:flex;align-items:center;justify-content:space-between;gap:8px}
+header,.readout {flex-wrap:wrap}
+header {margin-bottom:10px}
+small,.muted {font-size:12.5px;color:var(--sub)}
+.tabs {gap:4px;flex-shrink:0}
+button {font:inherit;font-size:12px;color:var(--ink);border:1px solid var(--rule);padding:6px 10px;background:none;cursor:pointer;border-radius:7px}
+button[aria-pressed=true] {background:var(--soft);border-color:var(--ink);font-weight:650}
+button:focus-visible,input:focus-visible {outline:2px solid var(--ring,var(--a));outline-offset:3px}
+.charts {display:grid;grid-template-columns:1fr 1fr;gap:22px;margin-top:18px}
+.chart {height:103px}
+.row {display:grid;grid-template-columns:72px 1fr 49px;margin-top:10px;font-size:13px}
+.row b {text-align:right}
+.track {height:11px;border-radius:3px;background:var(--soft)}
+.bar {height:100%;border-radius:3px;background:var(--a)}
+.row:last-child .bar {background:var(--b)}
+.label {font-weight:630;font-size:13px;border-bottom:1px solid var(--rule);padding-bottom:6px}
+.label span {font-weight:520;font-size:12.5px}
+#verdict {margin:12px 0 3px;font-weight:600;font-size:14px}
+.rule {border-top:1px solid var(--rule);margin:17px 0 14px}
+.readout label {font-weight:600}
+input {width:100%;margin:10px 0 2px;accent-color:var(--a)}
+.bounds {display:flex;justify-content:space-between;font-size:11.5px;color:var(--sub)}
+#upper{font-size:18px;font-weight:670}
+@media(max-width:565px){.charts{grid-template-columns:1fr;gap:6px}.chart{height:97px}.row{grid-template-columns:72px 1fr 50px}.readout{gap:3px}header{gap:10px}}
+</style>
+</head>
+<body>
+<main>
+<header><h2>What counts as success?</h2><div class="tabs" role="group" aria-label="Synthetic example size"><button data-n="8" aria-pressed="true">8 cases</button><button data-n="16" aria-pressed="false">16 cases</button></div></header>
+<p id="design"></p>
+<div id="charts" class="charts" aria-live="polite"></div>
+<p id="verdict"></p>
+<small>Constructed inputs to Council’s comparison function. The p-value describes the all-pass comparison only. No provider accuracy was measured.</small>
+<div class="rule"></div>
+<h2>How much risk could zero failures hide?</h2>
+<p class="muted">One-sided 95% upper bound after zero observed critical failures in a fixed sample of independent, representative cases.</p>
+<div class="readout"><label for="n"><output id="count"></output> independent cases</label><div><output id="upper"></output> upper bound</div></div>
+<input id="n" type="range" min="1" max="500" value="8" aria-label="Independent cases with zero critical failures">
+<div class="bounds"><span>1 case</span><span>500 cases</span></div>
+<p class="muted">Repeated runs of the same case do not increase this sample size. Getting below 1% requires 299 independent cases with zero critical failures under these assumptions.</p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+function plot(total,gains,p) {
+ const n=total/3, candidate=gains*3, baseline=n*2;
+ $('design').textContent='The baseline passes twice on every case. The candidate passes all three attempts on '+(gains===1?'one case':gains+' cases')+' and fails every other attempt.';
+ function graph(title,b,c,d) {
+   const row=(name,k)=>'<div class="row"><span>'+name+'</span><div class="track"><div class="bar" style="width:'+(k/d*100)+'%"></div></div><b>'+k+'/'+d+'</b></div>';
+   return '<div class="chart"><div class="label">'+title+'<span>'+(c>b?'+':'')+(c-b)+'</span></div>'+row('Baseline',b)+row('Candidate',c)+'</div>';
+ }
+ $('charts').innerHTML=graph('Cases passing all 3 attempts',0,gains,n)+graph('Total successful attempts',baseline,candidate,total);
+ $('verdict').textContent='Council returned SHIP with '+(baseline-candidate)+' fewer successful attempts (p = '+p+').';
+ for (const btn of document.querySelectorAll('button')) btn.setAttribute('aria-pressed',String(+btn.dataset.n===n));
+}
+for(const btn of document.querySelectorAll('button'))btn.onclick=()=>btn.dataset.n==='8'?plot(24,1,1):plot(48,6,0.03125);
+function update() {
+ const n=+$('n').value;
+ $('count').textContent=n;
+ $('upper').textContent=((1-Math.pow(.05,1/n))*100).toFixed(n>=200?3:1)+'%';
+ $('n').setAttribute('aria-valuetext',n+' cases, '+$('upper').textContent+' upper bound');
+}
+$('n').addEventListener('input',update);
+plot(24,1,1);update();
+</script>
+</body>
+</html>

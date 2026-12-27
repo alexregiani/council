@@ -75,7 +75,7 @@ test("Classic Council rejects right < 5 vetoes backed by non-serious nitpicks or
 
   assert.ok(retries.some((r) => r.step === "2-rate-gpt-again" && /quote that does not appear/.test(r.brief)));
   assert.ok(retries.some((r) => r.step === "2-rate-claude-again" && /marking any problem as serious/.test(r.brief)));
-  assert.ok(result.winner !== null);
+  assert.equal(result.winner, null, "Equal rivals must be held for review");
 });
 
 test("Round-4 Veto Assassin cannot steal #1 by unilaterally vetoing higher-scoring rivals, while honest whistleblowers still win", async (t) => {
@@ -132,8 +132,8 @@ test("Round-4 Veto Assassin cannot steal #1 by unilaterally vetoing higher-scori
   assert.equal(sabotaged.conflictedVeto.beneficiary, "gpt");
   assert.deepEqual(sabotaged.conflictedVeto.displaced, ["claude", "gemini"]);
   assert.ok(!stepsRun.some((s) => s.startsWith("5-fix")), "Skip winner-only 5-fix when victory is withheld");
-  assert.match(sabotaged.answer, /# Higher-Scored Draft \(Held on Uncorroborated Lone Veto\)\n\nStrong \$49 plan/);
-  assert.match(sabotaged.answer, /# Surviving Unvetoed Draft\n\nWeak \$19 plan/);
+  assert.match(sabotaged.answer, /# Draft under review\n\nStrong \$49 plan/);
+  assert.match(sabotaged.answer, /# Alternative draft\n\nWeak \$19 plan/);
   assert.ok(
     sabotaged.rigor?.alerts.some(
       (a) => a.code === "SABOTAGE_OR_SELF_BIAS_ALERT" && a.seat === "gpt" && a.round === "4-rate",

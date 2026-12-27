@@ -62,7 +62,7 @@ export const doubters = ({ given }: Round, author: string, [right]: Criterion[])
  * The answers from best to worst. One that a rater finds wrong goes behind those that nobody does,
  * whatever its score. Then the score decides, or the raters' picks where scores are too close to.
  * Also flags `conflictedVeto` on >=3-seat panels when `first` reached #1 only by vetoing all rivals
- * or casting the sole uncorroborated `right < 5` veto against a higher-scoring rival that other raters scored >= 8.
+ * or casting the sole uncorroborated `right < 5` veto against a rival that other raters scored >= 8.
  */
 export const decide = (
   round: Round,
@@ -72,6 +72,8 @@ export const decide = (
   scores: Record<string, number>;
   close: boolean;
   noWinner: boolean;
+  tied: boolean;
+  sensitiveToBallot?:{rater:string;alternative:string};
   conflictedVeto?: { beneficiary: string; displaced: string[] };
 } => {
   const { given, picks } = round;
@@ -99,7 +101,9 @@ export const decide = (
         const othersOnVictim = given.filter((g) => g.author === victim && g.rater !== first);
         if (othersOnVictim.length === 0) return false;
         if (sweptAllRivals && othersOnVictim.every((g) => g.scores[rightId] >= WRONG)) return true;
-        return scores[victim] > scores[first] && othersOnVictim.every((g) => g.scores[rightId] >= 8);
+        // A beneficiary's rating has already depressed the rival's score.
+        // Require independent confirmation before resolving a material veto.
+        return othersOnVictim.every((g) => g.scores[rightId] >= 8);
       })
       .sort((a, b) => scores[b] - scores[a]);
     if (displaced.length > 0) {
@@ -107,10 +111,20 @@ export const decide = (
     }
   }
 
+  // A soft downgrade can change the winner without triggering a veto. Remove
+  // the beneficiary's ratings, refit rater effects and require a material lead.
+  const remaining=given.filter(edge=>edge.rater!==first);
+  const leaveOut=!two&&!noWinner&&!conflictedVeto&&ranked.every(a=>remaining.some(e=>e.author===a))
+    ?fair(remaining):undefined;
+  const alternative=leaveOut && rest.filter(a=>remaining.every(e=>e.author!==a||e.scores[rightId]>=WRONG))
+    .sort((a,b)=>leaveOut[b]-leaveOut[a]).find(a=>leaveOut[a]-leaveOut[first]>=CLOSE-1e-8);
   return {
+    ...(alternative?{sensitiveToBallot:{rater:first,alternative}}:{}),
     order: [first, ...rest],
     scores,
     noWinner,
+    tied: !noWinner && level.some(other => other !== first && votes(other) === votes(first) &&
+      (two || Math.abs(scores[first]-scores[other]) < 1e-8)),
     ...(conflictedVeto ? { conflictedVeto } : {}),
     close: noWinner
       ? false

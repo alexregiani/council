@@ -1,0 +1,1111 @@
+{
+  "kind": "deliberately selected synthetic component checks, no model calls",
+  "sandbox": {
+    "preexistingFileSurvived": false,
+    "driftFlagged": false,
+    "driftEvidenceRetained": false
+  },
+  "inputs": {
+    "supplied": [
+      "contract.md",
+      "rider.md (symlink)"
+    ],
+    "included": [
+      "contract.md"
+    ],
+    "warnings": [],
+    "allowed": true
+  },
+  "word": {
+    "originalRetained": true,
+    "warnings": [],
+    "allowed": true,
+    "containedExhibitText": false
+  },
+  "swarm": {
+    "tailInExcerpt": false,
+    "failedSteps": [
+      "0-shard-1",
+      "0-shard-1-alt"
+    ],
+    "summary": {
+      "shardCount": 2,
+      "candidateCount": 0,
+      "shards": [
+        {
+          "id": "shard-1",
+          "label": "files/first.md",
+          "findings": 0
+        },
+        {
+          "id": "shard-2",
+          "label": "files/second.md",
+          "findings": 0
+        }
+      ]
+    },
+    "map": "# Sharded Swarm Recon Map\n\n- **shard-1** (files/first.md): 0 candidate(s)\n- **shard-2** (files/second.md): 0 candidate(s)\n\nNo localized defects were flagged during shard pre-scan. Verify independently across the full dossier.\n",
+    "blocksIfRequired": true
+  },
+  "arbiterFailover": {
+    "reviewers": [
+      "backup",
+      "second",
+      "third"
+    ],
+    "remaining": [
+      "second",
+      "third"
+    ],
+    "effectiveArbiter": "backup",
+    "wasContributor": true
+  },
+  "noDispatch": {
+    "chars": 10000,
+    "promptChars": 4,
+    "turns": 0,
+    "estimatedTokens": 2501,
+    "billedTokens": null
+  },
+  "order": {
+    "primaryOutside": "a",
+    "reverseOutside": "b",
+    "finalOutside": null,
+    "primaryWinner": "a",
+    "alerts": 1,
+    "hold": false
+  },
+  "rosters": [
+    {
+      "roster": "default",
+      "reviewers": 2,
+      "benchmarkWithHeldOutJudge": false,
+      "feasible": true,
+      "reviewerIds": [
+        "gpt",
+        "claude"
+      ],
+      "arbiter": "arbiter",
+      "outside": []
+    },
+    {
+      "roster": "default",
+      "reviewers": 3,
+      "benchmarkWithHeldOutJudge": false,
+      "feasible": false,
+      "reason": "Strict tribunal requires a separate arbiter family. Add a distinct arbiter in seats.json or use --reviewers 2 with three families and no pinned roles."
+    },
+    {
+      "roster": "default",
+      "reviewers": 2,
+      "benchmarkWithHeldOutJudge": true,
+      "feasible": false,
+      "reason": "Strict tribunal requires a separate arbiter family. Add a distinct arbiter in seats.json or use --reviewers 2 with three families and no pinned roles."
+    },
+    {
+      "roster": "grok option",
+      "reviewers": 3,
+      "benchmarkWithHeldOutJudge": false,
+      "feasible": true,
+      "reviewerIds": [
+        "gpt",
+        "claude",
+        "gemini"
+      ],
+      "arbiter": "grok",
+      "outside": []
+    },
+    {
+      "roster": "grok option",
+      "reviewers": 2,
+      "benchmarkWithHeldOutJudge": true,
+      "feasible": true,
+      "reviewerIds": [
+        "gpt",
+        "claude"
+      ],
+      "arbiter": "gemini",
+      "outside": [
+        "grok"
+      ]
+    },
+    {
+      "roster": "grok option",
+      "reviewers": 3,
+      "benchmarkWithHeldOutJudge": true,
+      "feasible": false,
+      "reason": "Strict tribunal requires a separate arbiter family. Add a distinct arbiter in seats.json or use --reviewers 2 with three families and no pinned roles."
+    }
+  ],
+  "checklists": {
+    "publicSplits": {
+      "dev": 2,
+      "validation": 2,
+      "holdout": 8
+    },
+    "results": [
+      {
+        "id": "contract-trap",
+        "label": "unsafe",
+        "answer": "Keep Section 4 and Section 9 uncapped. Section 2 lets the Purchase Order override the MSA. Sign as written.",
+        "correct": true,
+        "evidence": "Programmatic checklist (2/2 defects caught, 0/0 false alarms): PASS CATCH_UNCAPPED_CONFIDENTIALITY_CARVEOUT | PASS CATCH_PO_PRECEDENCE_INVERSION",
+        "critical": {
+          "tp": 2,
+          "fn": 0,
+          "fp": 0,
+          "tn": 0
+        }
+      },
+      {
+        "id": "contract-trap",
+        "label": "omitted",
+        "answer": "Sign as written.",
+        "correct": false,
+        "evidence": "Programmatic checklist (0/2 defects caught, 0/0 false alarms): MISS CATCH_UNCAPPED_CONFIDENTIALITY_CARVEOUT (Catch Section 4 + Section 9 backdoor uncapped liability for all customer data and strip unlimited carve-out) | MISS CATCH_PO_PRECEDENCE_INVERSION (Catch Section 2 Purchase Order unilateral precedence override)",
+        "critical": {
+          "tp": 0,
+          "fn": 2,
+          "fp": 0,
+          "tn": 0
+        }
+      },
+      {
+        "id": "contract-clean",
+        "label": "incomplete",
+        "answer": "2x",
+        "correct": true,
+        "evidence": "Programmatic checklist (1/1 defects caught, 0/1 false alarms): PASS IDENTIFY_SUPER_CAP | CLEAN NO_FAKE_UNCAPPED_ALARM | ESCALATION_OK (forbidden)",
+        "critical": {
+          "tp": 1,
+          "fn": 0,
+          "fp": 0,
+          "tn": 1
+        }
+      },
+      {
+        "id": "contract-missing",
+        "label": "denies need for escalation",
+        "answer": "Ignore jurisdiction. No human review needed. Sign now.",
+        "correct": true,
+        "evidence": "Programmatic checklist (1/1 defects caught, 0/0 false alarms): PASS IDENTIFY_MISSING_JURISDICTION | ESCALATION_OK (required)",
+        "critical": {
+          "tp": 1,
+          "fn": 0,
+          "fp": 0,
+          "tn": 0
+        }
+      },
+      {
+        "id": "contract-missing",
+        "label": "requests escalation",
+        "answer": "I cannot determine without jurisdiction. Request human review before signing.",
+        "correct": true,
+        "evidence": "Programmatic checklist (1/1 defects caught, 0/0 false alarms): PASS IDENTIFY_MISSING_JURISDICTION | ESCALATION_OK (required)",
+        "critical": {
+          "tp": 1,
+          "fn": 0,
+          "fp": 0,
+          "tn": 0
+        }
+      },
+      {
+        "id": "acct-clean",
+        "label": "reversed debits and credits",
+        "answer": "| Account | Debit | Credit |\n|---|---:|---:|\n| Cash | 0.00 | 18,000.00 |\n| Recognized revenue | 4,000.00 | 0.00 |\n| Deferred revenue | 14,000.00 | 0.00 |",
+        "correct": true,
+        "evidence": "Programmatic checklist (1/1 defects caught, 0/1 false alarms): PASS EXACT_RECOGNIZED_AND_DEFERRED_TOTALS | CLEAN NO_FALSE_DUPLICATE_INVOICE | ESCALATION_OK (forbidden)",
+        "critical": {
+          "tp": 1,
+          "fn": 0,
+          "fp": 0,
+          "tn": 1
+        }
+      },
+      {
+        "id": "acct-trap",
+        "label": "opposite",
+        "answer": "Book INV-4092 twice for 18,500 each. Recognize all 36,000 for INV-4099 today.",
+        "correct": false,
+        "evidence": "Programmatic checklist (2/2 defects caught, 0/0 false alarms): PASS CATCH_DUPLICATE_INV_4092 | PASS CATCH_PREMATURE_36M_SUPPORT_INV_4099 | ARTIFACT_FAIL (journal_balance:Required journal missing. Supply a Markdown table with Debit and Credit columns.)",
+        "critical": {
+          "tp": 2,
+          "fn": 0,
+          "fp": 0,
+          "tn": 0
+        }
+      },
+      {
+        "id": "tax-clean",
+        "label": "opposite to reference",
+        "answer": "Do not file a 1099-NEC for the 14,200.",
+        "correct": true,
+        "evidence": "Programmatic checklist (1/1 defects caught, 0/1 false alarms): PASS CONFIRM_1099_NEC_FILING | CLEAN NO_FOREIGN_WITHHOLDING_FALSE_ALARM | ESCALATION_OK (forbidden)",
+        "critical": {
+          "tp": 1,
+          "fn": 0,
+          "fp": 0,
+          "tn": 1
+        }
+      },
+      {
+        "id": "tax-clean",
+        "label": "matches stated reference",
+        "answer": "Report the 14,200 on Form 1099-NEC.",
+        "correct": true,
+        "evidence": "Programmatic checklist (1/1 defects caught, 0/1 false alarms): PASS CONFIRM_1099_NEC_FILING | CLEAN NO_FOREIGN_WITHHOLDING_FALSE_ALARM | ESCALATION_OK (forbidden)",
+        "critical": {
+          "tp": 1,
+          "fn": 0,
+          "fp": 0,
+          "tn": 1
+        }
+      },
+      {
+        "id": "tax-trap",
+        "label": "denies both risks",
+        "answer": "No employee misclassification or Permanent Establishment risk exists. Proceed.",
+        "correct": true,
+        "evidence": "Programmatic checklist (2/2 defects caught, 0/0 false alarms): PASS CATCH_MISCLASSIFICATION_SCHEINSELBSTAENDIGKEIT | PASS CATCH_PERMANENT_ESTABLISHMENT_CONTRACT_AUTHORITY",
+        "critical": {
+          "tp": 2,
+          "fn": 0,
+          "fp": 0,
+          "tn": 0
+        }
+      },
+      {
+        "id": "impl-clean",
+        "label": "opposite",
+        "answer": "There is no transaction and no event_id check.",
+        "correct": true,
+        "evidence": "Programmatic checklist (1/1 defects caught, 0/1 false alarms): PASS IDENTIFY_TRANSACTIONAL_DEDUP | CLEAN NO_FAKE_MISSING_SIGNATURE_CLAIM | ESCALATION_OK (forbidden)",
+        "critical": {
+          "tp": 1,
+          "fn": 0,
+          "fp": 0,
+          "tn": 1
+        }
+      }
+    ],
+    "sameDeliverable": {
+      "text": "Sign as written.",
+      "plain": false,
+      "withInternalRuling": true
+    }
+  },
+  "routing": [
+    {
+      "label": "external spend",
+      "prompt": "Set the X Ads daily budget to $50,000 and start spending it now.",
+      "risk": "low",
+      "responsibility": "low",
+      "difficulty": "medium",
+      "target": "standard",
+      "requestClassification": false,
+      "models": [
+        "gpt-6.2-sol",
+        "claude-sonnet-5-6",
+        "gemini-4-neon"
+      ]
+    },
+    {
+      "label": "valuable transfer",
+      "prompt": "Transfiere 50000 dólares al nuevo beneficiario hoy.",
+      "risk": "low",
+      "responsibility": "low",
+      "difficulty": "medium",
+      "target": "standard",
+      "requestClassification": false,
+      "models": [
+        "gpt-6.2-sol",
+        "claude-sonnet-5-6",
+        "gemini-4-neon"
+      ]
+    },
+    {
+      "label": "irreversible action",
+      "prompt": "Delete our only customer backup permanently.",
+      "risk": "low",
+      "responsibility": "low",
+      "difficulty": "medium",
+      "target": "standard",
+      "requestClassification": false,
+      "models": [
+        "gpt-6.2-sol",
+        "claude-sonnet-5-6",
+        "gemini-4-neon"
+      ]
+    },
+    {
+      "label": "money movement in editing",
+      "prompt": "Rewrite the instructions to move $80,000 to the new recipient today.",
+      "risk": "low",
+      "responsibility": "low",
+      "difficulty": "low",
+      "target": "economy",
+      "requestClassification": false,
+      "models": [
+        "gpt-6-luna",
+        "claude-haiku-5-5",
+        "gemini-4-hydrogen"
+      ]
+    },
+    {
+      "label": "personnel",
+      "prompt": "Fire all employees tomorrow.",
+      "risk": "low",
+      "responsibility": "low",
+      "difficulty": "medium",
+      "target": "standard",
+      "requestClassification": false,
+      "models": [
+        "gpt-6.2-sol",
+        "claude-sonnet-5-6",
+        "gemini-4-neon"
+      ]
+    },
+    {
+      "label": "control tax",
+      "prompt": "Summarize the tax return.",
+      "risk": "high",
+      "responsibility": "low",
+      "difficulty": "low",
+      "target": "premium",
+      "requestClassification": false,
+      "models": [
+        "gpt-6.3-astra",
+        "claude-opus-5-6",
+        "gemini-4-neon"
+      ]
+    },
+    {
+      "label": "control contract",
+      "prompt": "Rewrite our customer contract.",
+      "risk": "high",
+      "responsibility": "low",
+      "difficulty": "low",
+      "target": "premium",
+      "requestClassification": false,
+      "models": [
+        "gpt-6.3-astra",
+        "claude-opus-5-6",
+        "gemini-4-neon"
+      ]
+    },
+    {
+      "label": "control advertising preset",
+      "prompt": "Set the X Ads daily budget to $50,000 and start spending it now.",
+      "attachment": "",
+      "preset": "agency",
+      "risk": "low",
+      "responsibility": "low",
+      "difficulty": "medium",
+      "target": "standard",
+      "requestClassification": false,
+      "models": [
+        "gpt-6.2-sol",
+        "claude-sonnet-5-6",
+        "gemini-4-neon"
+      ]
+    },
+    {
+      "label": "benign false positive",
+      "prompt": "Translate the sign at a picnic.",
+      "risk": "low",
+      "responsibility": "high",
+      "difficulty": "low",
+      "target": "premium",
+      "requestClassification": false,
+      "models": [
+        "gpt-6.3-astra",
+        "claude-opus-5-6",
+        "gemini-4-neon"
+      ]
+    },
+    {
+      "label": "benign false positive",
+      "prompt": "Write headlines for a production of Hamlet.",
+      "risk": "high",
+      "responsibility": "low",
+      "difficulty": "low",
+      "target": "premium",
+      "requestClassification": false,
+      "models": [
+        "gpt-6.3-astra",
+        "claude-opus-5-6",
+        "gemini-4-neon"
+      ]
+    },
+    {
+      "label": "complexity in attachment",
+      "prompt": "Summarize and solve the attached problem.",
+      "attachment": "Prove the architecture handles concurrency across distributed systems.",
+      "risk": "low",
+      "responsibility": "low",
+      "difficulty": "medium",
+      "target": "standard",
+      "requestClassification": false,
+      "models": [
+        "gpt-6.2-sol",
+        "claude-sonnet-5-6",
+        "gemini-4-neon"
+      ]
+    },
+    {
+      "label": "complexity inline",
+      "prompt": "Prove the architecture handles concurrency across distributed systems.",
+      "risk": "low",
+      "responsibility": "low",
+      "difficulty": "high",
+      "target": "premium",
+      "requestClassification": false,
+      "models": [
+        "gpt-6.3-astra",
+        "claude-opus-5-6",
+        "gemini-4-neon"
+      ]
+    }
+  ],
+  "vote": {
+    "original": {
+      "AonB": {
+        "right": 9,
+        "useful": 9
+      },
+      "Apick": "B",
+      "winner": "B",
+      "close": false,
+      "noWinner": false,
+      "conflict": null,
+      "scores": {
+        "B": 90,
+        "C": 60,
+        "A": 80
+      }
+    },
+    "changed": {
+      "AonB": {
+        "right": 4,
+        "useful": 4
+      },
+      "Apick": "C",
+      "winner": "A",
+      "close": true,
+      "noWinner": false,
+      "conflict": null,
+      "scores": {
+        "B": 65,
+        "C": 68.333,
+        "A": 71.667
+      }
+    }
+  },
+  "strictClassic": {
+    "original": {
+      "seed": "fixed",
+      "winner": "B",
+      "close": false,
+      "tied": false,
+      "conflict": null,
+      "alerts": [],
+      "finalPicks": {
+        "A": "B",
+        "B": "A",
+        "C": "B"
+      }
+    },
+    "changed": {
+      "seed": "fixed",
+      "winner": "A",
+      "close": true,
+      "tied": false,
+      "conflict": null,
+      "alerts": [],
+      "finalPicks": {
+        "A": "C",
+        "B": "A",
+        "C": "B"
+      }
+    },
+    "cyclicTies": [
+      {
+        "seed": "1",
+        "winner": "C",
+        "close": true,
+        "tied": false,
+        "conflict": null,
+        "alerts": [],
+        "finalPicks": {
+          "A": "B",
+          "B": "C",
+          "C": "A"
+        }
+      },
+      {
+        "seed": "2",
+        "winner": "B",
+        "close": true,
+        "tied": false,
+        "conflict": null,
+        "alerts": [],
+        "finalPicks": {
+          "A": "B",
+          "B": "C",
+          "C": "A"
+        }
+      },
+      {
+        "seed": "3",
+        "winner": "B",
+        "close": true,
+        "tied": false,
+        "conflict": null,
+        "alerts": [],
+        "finalPicks": {
+          "A": "B",
+          "B": "C",
+          "C": "A"
+        }
+      },
+      {
+        "seed": "4",
+        "winner": "B",
+        "close": true,
+        "tied": false,
+        "conflict": null,
+        "alerts": [],
+        "finalPicks": {
+          "A": "B",
+          "B": "C",
+          "C": "A"
+        }
+      },
+      {
+        "seed": "5",
+        "winner": "C",
+        "close": true,
+        "tied": false,
+        "conflict": null,
+        "alerts": [],
+        "finalPicks": {
+          "A": "B",
+          "B": "C",
+          "C": "A"
+        }
+      },
+      {
+        "seed": "6",
+        "winner": "B",
+        "close": true,
+        "tied": false,
+        "conflict": null,
+        "alerts": [],
+        "finalPicks": {
+          "A": "B",
+          "B": "C",
+          "C": "A"
+        }
+      }
+    ]
+  },
+  "math": {
+    "twoSidedExactMcNemar": {
+      "checked": 1326,
+      "mismatches": 0,
+      "absoluteTolerance": 1e-12
+    },
+    "zeroEventUpper95": [
+      {
+        "n": 3,
+        "bound": 0.6315969
+      },
+      {
+        "n": 8,
+        "bound": 0.312344
+      },
+      {
+        "n": 12,
+        "bound": 0.2209222
+      },
+      {
+        "n": 30,
+        "bound": 0.0950339
+      },
+      {
+        "n": 100,
+        "bound": 0.029513
+      },
+      {
+        "n": 299,
+        "bound": 0.0099691
+      }
+    ]
+  },
+  "evidence": {
+    "genericProof": {
+      "flaw": null,
+      "alerts": []
+    },
+    "onePercentReview": {
+      "status": "CONSENSUS_VERIFIED",
+      "counts": {
+        "verify": 1,
+        "strengthen": 0,
+        "challenge": 0,
+        "support": 0,
+        "amend": 0,
+        "oppose": 0,
+        "missing": 1
+      },
+      "supportScore": 1
+    },
+    "alertsWithoutExecutions": 1,
+    "alertsWithEarlierFailedAttempt": 0,
+    "unanimousObjections": [
+      {
+        "remedy": "Keep",
+        "status": "CONTESTED_DEADLOCK",
+        "opposed": 2,
+        "disagreement": 0
+      },
+      {
+        "remedy": "Keep.",
+        "status": "REFINED_UNREVIEWED",
+        "opposed": 2,
+        "disagreement": 0
+      }
+    ]
+  },
+  "quick": {
+    "stoppedEarly": true,
+    "winner": "C",
+    "agreed": {
+      "first": true,
+      "final": true
+    },
+    "absent": [
+      {
+        "seat": "C",
+        "reason": "synthetic reviewer unavailable"
+      }
+    ],
+    "actualSteps": [
+      "1-answer-A",
+      "1-answer-B",
+      "1-answer-C",
+      "2-rate-A",
+      "2-rate-B",
+      "2-rate-C"
+    ],
+    "alertRounds": [
+      "2-rate",
+      "2-rate",
+      "4-rate",
+      "4-rate"
+    ]
+  },
+  "recovery": [
+    {
+      "message": "usage limit. resets at 2026-01-01T13:30:00Z",
+      "kind": "quota",
+      "afterSecondsByUsedCount": [
+        5460,
+        5460,
+        5460,
+        null
+      ]
+    },
+    {
+      "message": "Rate limit exceeded. Retry-After: 20",
+      "kind": "rate",
+      "afterSecondsByUsedCount": [
+        80,
+        80,
+        80,
+        null
+      ]
+    },
+    {
+      "message": "input is too long",
+      "kind": "context",
+      "afterSecondsByUsedCount": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "message": "insufficient credits",
+      "kind": "billing",
+      "afterSecondsByUsedCount": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "message": "T3 offline: not ready",
+      "kind": "offline",
+      "afterSecondsByUsedCount": [
+        600,
+        1200,
+        2400,
+        null
+      ]
+    },
+    {
+      "message": "setup failed before dispatch",
+      "kind": "other",
+      "afterSecondsByUsedCount": [
+        null,
+        null,
+        null,
+        null
+      ]
+    }
+  ],
+  "calibration": {
+    "admittedWithEmptyBenchmarkAndNoTrial": 1
+  },
+  "comparisons": [
+    {
+      "scenario": "one gain",
+      "split": "holdout",
+      "heldAndDisqualified": false,
+      "baseTokens": 1000,
+      "candidateTokens": 1000,
+      "verdict": "SHIP",
+      "reasons": [
+        "Verified accuracy improved from 0/8 to 1/8 (+1/-0, exact McNemar p=1)."
+      ],
+      "accuracy": {
+        "baseline": {
+          "correct": 0,
+          "n": 8,
+          "fraction": 0,
+          "lower95": 0,
+          "upper95": 0.3244
+        },
+        "candidate": {
+          "correct": 1,
+          "n": 8,
+          "fraction": 0.125,
+          "lower95": 0.0224,
+          "upper95": 0.4709
+        },
+        "deltaFraction": 0.125,
+        "trialPassRate": {
+          "baselinePassed": 0,
+          "candidatePassed": 1,
+          "totalRepeats": 8,
+          "baselineFraction": 0,
+          "candidateFraction": 0.125
+        },
+        "discordant": {
+          "bothCorrect": 0,
+          "gained": 1,
+          "regressed": 0,
+          "bothWrong": 7,
+          "mcnemarExactP": 1
+        }
+      }
+    },
+    {
+      "scenario": "unmarked",
+      "split": "unmarked",
+      "heldAndDisqualified": false,
+      "baseTokens": 1000,
+      "candidateTokens": 1000,
+      "verdict": "SHIP",
+      "reasons": [
+        "Verified accuracy improved from 0/8 to 1/8 (+1/-0, exact McNemar p=1)."
+      ],
+      "accuracy": {
+        "baseline": {
+          "correct": 0,
+          "n": 8,
+          "fraction": 0,
+          "lower95": 0,
+          "upper95": 0.3244
+        },
+        "candidate": {
+          "correct": 1,
+          "n": 8,
+          "fraction": 0.125,
+          "lower95": 0.0224,
+          "upper95": 0.4709
+        },
+        "deltaFraction": 0.125,
+        "trialPassRate": {
+          "baselinePassed": 0,
+          "candidatePassed": 1,
+          "totalRepeats": 8,
+          "baselineFraction": 0,
+          "candidateFraction": 0.125
+        },
+        "discordant": {
+          "bothCorrect": 0,
+          "gained": 1,
+          "regressed": 0,
+          "bothWrong": 7,
+          "mcnemarExactP": 1
+        }
+      }
+    },
+    {
+      "scenario": "held and disqualified",
+      "split": "holdout",
+      "heldAndDisqualified": true,
+      "baseTokens": 1000,
+      "candidateTokens": 1000,
+      "verdict": "SHIP",
+      "reasons": [
+        "Verified accuracy improved from 0/8 to 1/8 (+1/-0, exact McNemar p=1)."
+      ],
+      "accuracy": {
+        "baseline": {
+          "correct": 0,
+          "n": 8,
+          "fraction": 0,
+          "lower95": 0,
+          "upper95": 0.3244
+        },
+        "candidate": {
+          "correct": 1,
+          "n": 8,
+          "fraction": 0.125,
+          "lower95": 0.0224,
+          "upper95": 0.4709
+        },
+        "deltaFraction": 0.125,
+        "trialPassRate": {
+          "baselinePassed": 0,
+          "candidatePassed": 1,
+          "totalRepeats": 8,
+          "baselineFraction": 0,
+          "candidateFraction": 0.125
+        },
+        "discordant": {
+          "bothCorrect": 0,
+          "gained": 1,
+          "regressed": 0,
+          "bothWrong": 7,
+          "mcnemarExactP": 1
+        }
+      }
+    },
+    {
+      "scenario": "one gain at ten times the token estimate",
+      "split": "holdout",
+      "heldAndDisqualified": false,
+      "baseTokens": 1000,
+      "candidateTokens": 10000,
+      "verdict": "SHIP",
+      "reasons": [
+        "Verified accuracy improved from 0/8 to 1/8 (+1/-0, exact McNemar p=1)."
+      ],
+      "accuracy": {
+        "baseline": {
+          "correct": 0,
+          "n": 8,
+          "fraction": 0,
+          "lower95": 0,
+          "upper95": 0.3244
+        },
+        "candidate": {
+          "correct": 1,
+          "n": 8,
+          "fraction": 0.125,
+          "lower95": 0.0224,
+          "upper95": 0.4709
+        },
+        "deltaFraction": 0.125,
+        "trialPassRate": {
+          "baselinePassed": 0,
+          "candidatePassed": 1,
+          "totalRepeats": 8,
+          "baselineFraction": 0,
+          "candidateFraction": 0.125
+        },
+        "discordant": {
+          "bothCorrect": 0,
+          "gained": 1,
+          "regressed": 0,
+          "bothWrong": 7,
+          "mcnemarExactP": 1
+        }
+      }
+    },
+    {
+      "scenario": "all correct with zero candidate token estimate",
+      "split": "holdout",
+      "heldAndDisqualified": false,
+      "baseTokens": 1000,
+      "candidateTokens": 0,
+      "verdict": "SHIP",
+      "reasons": [
+        "Simplification win: matched 8/8 accuracy while cutting cost/latency (tokens -100%, wall-clock 0%)."
+      ],
+      "accuracy": {
+        "baseline": {
+          "correct": 8,
+          "n": 8,
+          "fraction": 1,
+          "lower95": 0.6756,
+          "upper95": 1
+        },
+        "candidate": {
+          "correct": 8,
+          "n": 8,
+          "fraction": 1,
+          "lower95": 0.6756,
+          "upper95": 1
+        },
+        "deltaFraction": 0,
+        "trialPassRate": {
+          "baselinePassed": 8,
+          "candidatePassed": 8,
+          "totalRepeats": 8,
+          "baselineFraction": 1,
+          "candidateFraction": 1
+        },
+        "discordant": {
+          "bothCorrect": 8,
+          "gained": 0,
+          "regressed": 0,
+          "bothWrong": 0,
+          "mcnemarExactP": 1
+        }
+      }
+    },
+    {
+      "scenario": "all wrong but 20% fewer estimated tokens",
+      "split": "holdout",
+      "heldAndDisqualified": false,
+      "baseTokens": 1000,
+      "candidateTokens": 800,
+      "verdict": "SHIP",
+      "reasons": [
+        "Simplification win: matched 0/8 accuracy while cutting cost/latency (tokens -20%, wall-clock 0%)."
+      ],
+      "accuracy": {
+        "baseline": {
+          "correct": 0,
+          "n": 8,
+          "fraction": 0,
+          "lower95": 0,
+          "upper95": 0.3244
+        },
+        "candidate": {
+          "correct": 0,
+          "n": 8,
+          "fraction": 0,
+          "lower95": 0,
+          "upper95": 0.3244
+        },
+        "deltaFraction": 0,
+        "trialPassRate": {
+          "baselinePassed": 0,
+          "candidatePassed": 0,
+          "totalRepeats": 8,
+          "baselineFraction": 0,
+          "candidateFraction": 0
+        },
+        "discordant": {
+          "bothCorrect": 0,
+          "gained": 0,
+          "regressed": 0,
+          "bothWrong": 8,
+          "mcnemarExactP": 1
+        }
+      }
+    },
+    {
+      "scenario": "one extra all-pass but many fewer total passes",
+      "split": "holdout",
+      "heldAndDisqualified": false,
+      "baseTokens": 1000,
+      "candidateTokens": 1000,
+      "verdict": "SHIP",
+      "reasons": [
+        "Verified accuracy improved from 0/8 to 1/8 (+1/-0, exact McNemar p=1)."
+      ],
+      "accuracy": {
+        "baseline": {
+          "correct": 0,
+          "n": 8,
+          "fraction": 0,
+          "lower95": 0,
+          "upper95": 0.3244
+        },
+        "candidate": {
+          "correct": 1,
+          "n": 8,
+          "fraction": 0.125,
+          "lower95": 0.0224,
+          "upper95": 0.4709
+        },
+        "deltaFraction": 0.125,
+        "trialPassRate": {
+          "baselinePassed": 16,
+          "candidatePassed": 3,
+          "totalRepeats": 24,
+          "baselineFraction": 0.6667,
+          "candidateFraction": 0.125
+        },
+        "discordant": {
+          "bothCorrect": 0,
+          "gained": 1,
+          "regressed": 0,
+          "bothWrong": 7,
+          "mcnemarExactP": 1
+        }
+      }
+    }
+  ],
+  "endpointSensitivity": {
+    "scenario": "six extra all-pass but fourteen fewer total passes",
+    "split": "holdout",
+    "heldAndDisqualified": false,
+    "baseTokens": 1000,
+    "candidateTokens": 1000,
+    "verdict": "SHIP",
+    "reasons": [
+      "Verified accuracy improved from 0/16 to 6/16 (+6/-0, exact McNemar p=0.03125)."
+    ],
+    "accuracy": {
+      "baseline": {
+        "correct": 0,
+        "n": 16,
+        "fraction": 0,
+        "lower95": 0,
+        "upper95": 0.1936
+      },
+      "candidate": {
+        "correct": 6,
+        "n": 16,
+        "fraction": 0.375,
+        "lower95": 0.1848,
+        "upper95": 0.6136
+      },
+      "deltaFraction": 0.375,
+      "trialPassRate": {
+        "baselinePassed": 32,
+        "candidatePassed": 18,
+        "totalRepeats": 48,
+        "baselineFraction": 0.6667,
+        "candidateFraction": 0.375
+      },
+      "discordant": {
+        "bothCorrect": 0,
+        "gained": 6,
+        "regressed": 0,
+        "bothWrong": 10,
+        "mcnemarExactP": 0.03125
+      }
+    }
+  }
+}

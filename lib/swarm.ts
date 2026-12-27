@@ -158,7 +158,7 @@ export const planDossierShards = (dossierDir: string): DossierShard[] => {
       id: `shard-${idx}`,
       label: slice.map((u) => u.label).join(" + ").slice(0, 120),
       files,
-      focusExcerpt: combined.slice(0, 24_000),
+      focusExcerpt: combined,
     });
   }
   return shards.length >= 2 ? shards : [];
@@ -288,7 +288,7 @@ export const runSwarmPreScan = async (
         }
         // If one ephemeral worker fails and a different active seat exists, try once on the next seat
         const altSeat = seats[(idx + 1) % seats.length];
-        if (altSeat.id === workerSeat.id) return { shard, findings: [] };
+        if (altSeat.id === workerSeat.id) return { shard, findings: [], unavailable:true };
         try {
           const filing = await withInstanceLock(altSeat.instance, () =>
             runner.get<ShardWorkerFiling>(
@@ -307,7 +307,7 @@ export const runSwarmPreScan = async (
           );
           return { shard, findings: filing.findings };
         } catch {
-          return { shard, findings: [] };
+          return { shard, findings: [], unavailable:true };
         }
       }
     }),
@@ -339,10 +339,13 @@ export const runSwarmPreScan = async (
     }
   }
 
-  const paperPath = tools.paper("0-swarm-map", formatSwarmMapPaper(shardStats, candidates));
+  const missing = shardOutputs.filter(r=>"unavailable" in r).map(r=>r.shard.id);
+  const warning = missing.length ? "Incomplete scan. Workers unavailable for " + missing.join(", ") + ". Review these sources in full.\n" : "";
+  const paperPath = tools.paper("0-swarm-map", warning + formatSwarmMapPaper(shardStats, candidates));
   return {
     paperPath,
     summary: {
+      ...(missing.length ? { unavailable: missing } : {}),
       shardCount: shards.length,
       candidateCount: candidates.length,
       shards: shardStats,

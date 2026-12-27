@@ -1,0 +1,165 @@
+{
+  "kind": "synthetic strict tribunal and benchmark using only the repository test double",
+  "results": [
+    {
+      "mode": "zero executions",
+      "answer": "Words for deliverableMarkdown.",
+      "includesCorrectTotal": false,
+      "status": "verified",
+      "reasons": [],
+      "approvals": 2,
+      "traceAlerts": 4,
+      "totalExecutions": 0,
+      "checks": [
+        [
+          "docx_export",
+          true
+        ],
+        [
+          "harness_wall",
+          true
+        ],
+        [
+          "telemetry_export",
+          true
+        ]
+      ],
+      "cachedDiscoveryBound": false,
+      "draftVerificationDispatches": [
+        "send",
+        "send"
+      ]
+    },
+    {
+      "mode": "unrelated calculation from fake-t3.ts",
+      "answer": "Words for deliverableMarkdown.",
+      "includesCorrectTotal": false,
+      "status": "verified",
+      "reasons": [],
+      "approvals": 2,
+      "traceAlerts": 0,
+      "totalExecutions": 9,
+      "checks": [
+        [
+          "docx_export",
+          true
+        ],
+        [
+          "harness_wall",
+          true
+        ],
+        [
+          "telemetry_export",
+          true
+        ]
+      ],
+      "cachedDiscoveryBound": false,
+      "draftVerificationDispatches": [
+        "send",
+        "send"
+      ]
+    }
+  ],
+  "benchmark": {
+    "roster": "seats.grok.json via fake CLI, fixed first rotation row, all four methods",
+    "plannedJudgeFilings": 2,
+    "reviewers": [
+      "gpt",
+      "claude"
+    ],
+    "arbiter": "gemini",
+    "outside": [
+      "grok"
+    ],
+    "methods": [
+      {
+        "id": "adversarial-tribunal",
+        "steps": 9,
+        "eligibility": "disqualified"
+      },
+      {
+        "id": "bo3-claude",
+        "steps": 4,
+        "eligibility": "disqualified"
+      },
+      {
+        "id": "bo3-gpt",
+        "steps": 4,
+        "eligibility": "disqualified"
+      },
+      {
+        "id": "classic-council",
+        "steps": 8,
+        "eligibility": "disqualified"
+      },
+      {
+        "id": "solo-claude",
+        "steps": 1,
+        "eligibility": "disqualified"
+      },
+      {
+        "id": "solo-gpt",
+        "steps": 1,
+        "eligibility": "disqualified"
+      }
+    ],
+    "observedFakeDispatches": 29,
+    "reportedDispatches": 29,
+    "reportedLogicalSteps": 29,
+    "billedTokens": null,
+    "actualCost": null,
+    "complete": {
+      "reviewed": 6,
+      "correct": 0
+    },
+    "missingMasterDossier": {
+      "reviewed": 6,
+      "correct": 6
+    }
+  },
+  "selfAuditDryRun": {
+    "previousSourceRetained": false,
+    "previousBriefUnchanged": false
+  },
+  "recovery": {
+    "scenario": "one synthetic client lock in discovery, released before manual resume",
+    "pause": "manual",
+    "stepAttempts": 1,
+    "failedDispatches": [
+      [
+        "initial",
+        "failed"
+      ],
+      [
+        "continuation",
+        "failed"
+      ],
+      [
+        "continuation",
+        "failed"
+      ]
+    ],
+    "savedHealthyFilings": 1,
+    "previouslySuccessfulStepsDispatchedAgain": 0,
+    "resumed": true
+  },
+  "calibration": {
+    "fixture": "four-family fake CLI, tribunal, fixed, dev",
+    "tiers": [
+      "economy",
+      "premium",
+      "standard"
+    ],
+    "judgeFamilies": [
+      "anthropic",
+      "google",
+      "openai",
+      "xai"
+    ],
+    "outsideJudges": [],
+    "judgeOrder": "single",
+    "dispatches": 43,
+    "sameInputMatchedObservations": 1,
+    "tierSource": "rules"
+  }
+}

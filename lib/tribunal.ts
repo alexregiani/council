@@ -346,16 +346,6 @@ const formatArbiterBlackboard = (
               isZeroSupportConceded ? "FLAG: CONCEDED_ZERO_PEER_SUPPORT" : null,
             ].filter(Boolean);
 
-            if (isZeroSupportConceded) {
-              return [
-                `## ${iss.issueId} [${iss.severity}] — ${inlineClean(iss.title)} *(Conceded, 0 peer support)*`,
-                `- Raised by: ${iss.authorAlias} | Anchor: ${inlineClean(iss.anchor)} | ${formatPeerCounts(iss)}`,
-                `- Quote: ${formatQuoteStatus(iss.quote, iss.quoteMatch)}`,
-                `- Claim:\n${quoted(iss.claim)}`,
-                reb,
-              ].join("\n");
-            }
-
             return [
               `## ${iss.issueId} [${iss.severity}] — ${inlineClean(iss.title)}`,
               `- Raised by: ${iss.authorAlias} (Round ${iss.originRound})${flags.length ? ` | ${flags.join(" | ")}` : ""}`,
@@ -475,6 +465,8 @@ export function reconcileVerification(result: TribunalResult): void {
   if (!v) return;
   const reasons = v.reasons ??= [];
   const checks = result.artifacts?.checks;
+  const claims=checks?.filter(c=>c.kind==="claim")??[];
+  v.evidence={coverage:"complete",assertionsChecked:claims.length,assertionsPassed:claims.filter(c=>c.passed).length,humanAuthorized:false};
   if (v.checkedAnswerSha256 !== createHash("sha256").update(result.answer).digest("hex"))
     reasons.push("Answer changed after verification.");
   if (!checks?.length || checks.some(c => !c.passed)) reasons.push("Missing or failed deterministic checks.");
@@ -641,6 +633,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
         if (!target || target.authorSeat === reviewerId) continue;
         target.crossExaminations.push({
           ...entry,
+          remedySha256:createHash("sha256").update(target.initialRemedy).digest("hex"),
           reviewerSeat: reviewerId,
           reviewerAlias: aliases[reviewerId],
         });
@@ -747,6 +740,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
         if (!target || target.authorSeat === seatId) continue;
         target.boardVotes.push({
           ...vote,
+          remedySha256:createHash("sha256").update(target.initialRemedy).digest("hex"),
           voterSeat: seatId,
           voterAlias: aliases[seatId],
         });
@@ -771,9 +765,10 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
     if (perSeat[alert.seat]) perSeat[alert.seat].alerts++;
   }
 
-  computeTribunalConsensus(issues, Math.max(0, runner.activeSeats().length - 1));
+  computeTribunalConsensus(issues, Math.max(0, run.seats.length - 1));
 
   // Phase 4: Decoupled Arbiter (isolated fresh thread, Proof-Over-Plurality rule, strict validation & failover)
+  for(const issue of issues) issue.currentRemedySha256=createHash("sha256").update(issue.currentRemedy).digest("hex");
   const fallbackArbiter: Seat = {
     ...runner.activeSeats()[0],
     id: "arbiter",
@@ -830,7 +825,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
             seat,
             briefs.tribunalVerifySynthesis(run, aliases[seat.id], draftPaper),
             verifySynthesisSchema(adoptedIds.size),
-            (val) => verifySynthesisFlaw(val, adoptedIds),
+            (val) => verifySynthesisFlaw(val, adoptedIds), null,
           );
           return { seatId: seat.id, alias: aliases[seat.id], filing: v };
         } catch (err) {
@@ -876,7 +871,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
     const missingRulingsReported = [...missingSet].sort();
     if (missingRulingsReported.length === 0 && fatalRegs.length === 0) {
       verification = {
-        status: "verified",
+        status: "panel_approved",
         reviewers: validVerifications.length,
         approvals,
         missingRulingsReported: [],
@@ -967,7 +962,7 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
           if (failures.length || approvals !== verifySeats.length || approvals < 2)
             reasons.push("Final approval missing from at least one reviewer.");
           verification.finalReview = { reviewers: checks.length - failures.length, approvals, unresolved: [...reasons] };
-          if (!reasons.length) verification.status = "repaired";
+          if (!reasons.length) verification.status = "panel_repaired";
         }
         verification.reasons = reasons;
       } catch (err) {
@@ -986,8 +981,13 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
 
   verification.checkedAnswerSha256 = createHash("sha256").update(finalDeliverable).digest("hex");
   const reasons = verification.reasons ??= [];
+  if (verification.status === "panel_approved" && verification.approvals !== verification.reviewers)
+    reasons.push("Every final reviewer must explicitly approve.");
+  if (alerts.some(a=>a.code==="UNVERIFIED_ARITHMETIC")) reasons.push("Unresolved calculation evidence.");
   if (verification.reviewers !== run.seats.length || verification.reviewers < 2)
     reasons.push("Missing final review coverage.");
+  if (run.stageDir && (quantitative || run.routing?.risk==="high" || run.routing?.responsibility==="high"))
+    reasons.push("Consequential or quantitative draft requires independent claim checks and human authorization.");
   if (run.routing?.allocation?.policy === "strict" && dissents.length)
     reasons.push("Unresolved specialist dissent requires human review.");
   if (run.routing?.allocation?.separateArbiter === false && (run.routing.risk === "high" || run.routing.responsibility === "high"))
@@ -1022,7 +1022,9 @@ export const holdTribunal = async (run: Run, tools: Tools): Promise<TribunalResu
   const escalationCards = verdict.humanEscalations.length;
   const rejectedIssues = issues.filter((i) => i.adjudication?.ruling === "rejected").length;
   const concededIssues = issues.filter((i) => i.rebuttal?.positionDelta === "conceded").length;
-  const contestedCount = issues.filter((i) => i.status === "CONTESTED_DEADLOCK").length;
+  const contestedCount = issues.filter(i=>i.status !== "CONCEDED_WITHDRAWN" &&
+    (i.status === "CONTESTED_DEADLOCK" || i.crossExaminations.some(c=>c.stance==="challenge") ||
+      i.boardVotes.some(v=>v.vote==="oppose"))).length;
   const activeCount = issues.filter((i) => i.status !== "CONCEDED_WITHDRAWN").length;
 
   return {

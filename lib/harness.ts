@@ -1,9 +1,8 @@
 // Physical harness walls & observable verification probes.
 //
 // 1. Neutral T3 execution sandbox outside the Council checkout (0o555 read-only directory, zero `cases/` or keys).
-// 2. OS kernel read-only locks (0o444 files / 0o555 dirs) on staged `dossier/`, `papers/`, and `verify-<token>.mjs`.
+// 2. Read-only mode bits (a same-user process can change these) (0o444 files / 0o555 dirs) on staged `dossier/`, `papers/`, and `verify-<token>.mjs`.
 // 3. Per-step opaque verification probe (`verify-<12hex>.mjs`) recording deterministic execution receipts outside `stageDir`.
-import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -14,7 +13,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  statSync,
+  renameSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -63,43 +62,65 @@ export const lockReadOnlyTree = (targetPath: string): void => {
   }
 };
 
-/**
- * Materialize and lock an isolated neutral T3 workspace completely outside `root`.
- * Child threads launch here instead of `root`, physically hiding `cases/`, sibling contenders, and answer keys,
- * and `0o555` prevents seats from dropping files in `cwd`.
- */
-export const resolveSandboxDir = (root: string): string => {
-  const canonicalRoot = existsSync(root) ? realpathSync(root) : resolve(root);
-  const configured = process.env.COUNCIL_SANDBOX_DIR?.trim();
-  const rawSandbox = configured
-    ? resolve(configured)
-    : process.env.FAKE_T3
-      ? join(tmpdir(), `council-sandbox-${sha256(canonicalRoot).slice(0, 16)}`)
-      : join(homedir(), ".council", "sandbox");
+// Resolve missing components against the nearest real ancestor before any mutation.
+export function sandboxPath(root: string) {
+  const canonicalRoot = realpathSync(root);
+  const raw = resolve(process.env.COUNCIL_SANDBOX_DIR?.trim() || (process.env.FAKE_T3
+    ? join(tmpdir(), "council-sandbox-" + sha256(canonicalRoot).slice(0, 16))
+    : join(homedir(), ".council", "sandbox")));
+  let parent = raw;
+  while (!lstatSync(parent, {throwIfNoEntry:false})) parent = dirname(parent);
+  if (lstatSync(parent).isSymbolicLink() && parent === raw) throw new Error("Harness wall violation: linked sandbox.");
+  const path = resolve(realpathSync(parent), relative(parent, raw));
+  if (isSubpathOrSame(canonicalRoot,path) || isSubpathOrSame(path,canonicalRoot))
+    throw new Error("Harness wall violation: T3 execution sandbox must lie completely outside the Council project.");
+  return path;
+}
 
-  mkdirSync(dirname(rawSandbox), { recursive: true });
-  if (existsSync(rawSandbox)) unlockWritableTree(rawSandbox);
-  mkdirSync(rawSandbox, { recursive: true });
-  const sandboxDir = realpathSync(rawSandbox);
+export function inspectSandbox(path: string) {
+  const dir = lstatSync(path);
+  const file = join(path, "README.md");
+  const st = dir.isDirectory() && lstatSync(file, {throwIfNoEntry:false});
+  if (!st || !st.isFile() || st.nlink !== 1 || (dir.mode & 0o777) !== 0o555 ||
+      (st.mode & 0o777) !== 0o444 || readdirSync(path).length !== 1 ||
+      readFileSync(file,"utf8") !== SANDBOX_README)
+    throw new Error("Harness wall violation: unrecognized or changed sandbox. Preserved for inspection: " + path);
+  return path;
+}
 
-  if (isSubpathOrSame(canonicalRoot, sandboxDir) || isSubpathOrSame(sandboxDir, canonicalRoot)) {
-    throw new Error(
-      `Harness wall violation: T3 execution sandbox (${sandboxDir}) must lie completely outside the Council project (${canonicalRoot}).`,
-    );
-  }
-
-  // Purge any unexpected entries and leave only a read-only README notice before locking 0o555.
-  for (const entry of readdirSync(sandboxDir)) {
-    if (entry !== "README.md") {
-      rmSync(join(sandboxDir, entry), { recursive: true, force: true });
+// Publish a complete immutable directory once. Readers never repair, unlock or purge it.
+export function resolveSandboxDir(root: string) {
+  const path = sandboxPath(root);
+  if (!lstatSync(path, {throwIfNoEntry:false})) {
+    mkdirSync(dirname(path), {recursive:true, mode:0o700});
+    const temp = mkdtempSync(join(dirname(path), ".council-init-"));
+    try {
+      const notice = join(temp,"README.md");
+      writeFileSync(notice, SANDBOX_README, {flag:"wx"});
+      chmodSync(notice,0o444);
+      chmodSync(temp,0o555);
+      try { renameSync(temp,path); }
+      catch (err) { if (!existsSync(path)) throw err; }
+    } finally {
+      if (existsSync(temp)) {
+        unlockWritableTree(temp);
+        rmSync(temp,{recursive:true});
+      }
     }
   }
-  const readmePath = join(sandboxDir, "README.md");
-  writeFileSync(readmePath, SANDBOX_README, { mode: 0o444 });
-  chmodSync(readmePath, 0o444);
-  chmodSync(sandboxDir, 0o555);
-  return sandboxDir;
-};
+  return inspectSandbox(path);
+}
+
+const probeHashes = new Map<string,Map<string,string>>();
+const paperHashes = new Map<string,Map<string,string>>();
+const retained = new Set<string>();
+
+function assertReadOnly(path: string) {
+  const st = lstatSync(path);
+  if (st.isSymbolicLink() || (st.mode & 0o222) || (!st.isDirectory() && !st.isFile()))
+    throw new Error("Harness wall violation: staged input permissions changed: " + path);
+  if (st.isDirectory()) for (const entry of readdirSync(path)) assertReadOnly(join(path,entry));
+}
 
 /** Initialize OS read-only walls and an external trace store for an isolated stage directory. */
 export const initStageHarness = (stageDir: string): void => {
@@ -116,7 +137,9 @@ export const initStageHarness = (stageDir: string): void => {
 };
 
 export const cleanupStageHarness = (stageDir?: string): void => {
-  if (!stageDir) return;
+  if (!stageDir || retained.has(stageDir)) return;
+  paperHashes.delete(stageDir);
+  probeHashes.delete(stageDir);
   const traceDir = stageTraceDirs.get(stageDir);
   if (traceDir) {
     stageTraceDirs.delete(stageDir);
@@ -143,6 +166,9 @@ export const writeReadOnlyStagedPaper = (
   try {
     writeAtomic(stagedFile, content);
     chmodSync(stagedFile, 0o444);
+    const hashes = paperHashes.get(stageDir) ?? new Map<string,string>();
+    hashes.set(baseName,sha256(content));
+    paperHashes.set(stageDir,hashes);
   } finally {
     chmodSync(papersDir, 0o555);
   }
@@ -162,7 +188,7 @@ export const withVerificationProbeBrief = (brief: string, stageDir: string, prob
 const buildProbeScript = (dossierDir: string, scratchDir: string, receiptFile: string): string => `#!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const dossierDir = ${JSON.stringify(dossierDir)};
@@ -177,7 +203,7 @@ if (!target) {
   process.exit(2);
 }
 
-const env = { ...process.env, COUNCIL_DOSSIER_DIR: dossierDir, COUNCIL_SCRATCH_DIR: scratchDir };
+const env = { PATH: process.env.PATH, HOME: scratchDir, TMPDIR: scratchDir, COUNCIL_DOSSIER_DIR: dossierDir, COUNCIL_SCRATCH_DIR: scratchDir };
 const asFile = args.length === 1 && /\\.(?:m?js|cjs|ts)$/i.test(args[0])
   ? [resolve(dossierDir, args[0]), resolve(scratchDir, args[0]), resolve(args[0])].find((p) => existsSync(p))
   : undefined;
@@ -207,10 +233,10 @@ if (asFile) {
 
 const out = (res.stdout ?? "") + (res.stderr ?? "");
 const exitCode = typeof res.status === "number" ? res.status : 1;
-const codeSha256 = createHash("sha256").update(target).digest("hex");
+const codeSha256 = createHash("sha256").update(asFile ? readFileSync(asFile) : target).digest("hex");
 appendFileSync(
   receiptFile,
-  JSON.stringify({ atMs: Date.now(), codeSha256, exitCode, outputChars: out.length }) + "\\n",
+  JSON.stringify({ atMs: Date.now(), codeSha256, outputSha256: createHash("sha256").update(out).digest("hex"), exitCode, outputChars: out.length }) + "\\n",
 );
 
 if (res.stdout) process.stdout.write(res.stdout);
@@ -225,7 +251,7 @@ export const materializeVerificationProbe = (
   stageDir: string,
   aliasSeed: string,
   step: string,
-): { probePath: string; readReceipts: () => ProbeReceipts } => {
+): { probePath: string; readReceipts: (archivePath?:string) => ProbeReceipts } => {
   let traceDir = stageTraceDirs.get(stageDir);
   if (!traceDir || !existsSync(traceDir)) {
     traceDir = mkdtempSync(join(tmpdir(), "council-trace-"));
@@ -242,12 +268,18 @@ export const materializeVerificationProbe = (
     { mode: 0o555 },
   );
   chmodSync(probePath, 0o555);
+  const expected = probeHashes.get(stageDir) ?? new Map<string,string>();
+  expected.set(probePath, sha256(readFileSync(probePath)));
+  probeHashes.set(stageDir,expected);
 
-  const readReceipts = (): ProbeReceipts => {
+  const readReceipts = (archivePath?:string): ProbeReceipts => {
     if (!existsSync(receiptFile)) return { executions: 0, failures: 0 };
     let executions = 0;
     let failures = 0;
-    for (const line of readFileSync(receiptFile, "utf8").split("\n")) {
+    if (!lstatSync(receiptFile).isFile()) throw new Error("Invalid verification trace.");
+    const raw = readFileSync(receiptFile, "utf8");
+    if (archivePath) writeFileSync(archivePath,raw,{mode:0o600,flag:"wx"});
+    for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
       try {
         const rec = JSON.parse(line) as { exitCode?: number };
@@ -283,6 +315,7 @@ export const assertHarnessWalls = ({
   contextId: string;
   expectedIdentity?: { contentSha256: string; indexSha256: string };
 }): void => {
+  try {
   const checkDossier = (folder: string) => {
     if (fingerprint(folder) !== contextId) return false;
     if (expectedIdentity && JSON.stringify(dossierIdentity(folder)) !== JSON.stringify(expectedIdentity)) return false;
@@ -292,27 +325,35 @@ export const assertHarnessWalls = ({
     throw new Error("The shared files changed while the council was working, so the AIs no longer had the same ones.");
   }
   if (stageDir && existsSync(stageDir)) {
+    const probes=probeHashes.get(stageDir) ?? new Map<string,string>();
+    for (const [file,digest] of probes) {
+      if (!existsSync(file) || !lstatSync(file).isFile() || sha256(readFileSync(file))!==digest)
+        throw new Error("Harness wall violation: verification tool changed.");
+    }
     for (const entry of readdirSync(stageDir)) {
-      if (entry !== "dossier" && entry !== "papers" && entry !== "scratch" && !/^verify-[a-f0-9]{12}\.mjs$/.test(entry)) {
+      if (entry !== "dossier" && entry !== "papers" && entry !== "scratch" && !probes.has(join(stageDir,entry))) {
         throw new Error(`Harness wall violation: unexpected entry "${entry}" written to staged root.`);
       }
     }
     const stagedPapersDir = join(stageDir, "papers");
     const canonicalPapersDir = join(runDir, "papers");
-    if (existsSync(stagedPapersDir)) {
+    assertReadOnly(join(stageDir,"dossier"));
+    const expected = paperHashes.get(stageDir);
+    if (!lstatSync(stagedPapersDir).isDirectory() || readdirSync(stagedPapersDir).length !== (expected?.size ?? 0))
+      throw new Error("Harness wall violation: papers missing or injected.");
+    {
       for (const file of readdirSync(stagedPapersDir)) {
         const canonical = join(canonicalPapersDir, file);
-        if (!existsSync(canonical) || sha256(readFileSync(join(stagedPapersDir, file))) !== sha256(readFileSync(canonical))) {
+        if (!existsSync(canonical) || !lstatSync(join(stagedPapersDir,file)).isFile() || expected?.get(file) !== sha256(readFileSync(canonical)) || sha256(readFileSync(join(stagedPapersDir, file))) !== sha256(readFileSync(canonical))) {
           throw new Error(`Harness wall violation: staged paper "${file}" was altered or injected.`);
         }
       }
     }
   }
-  const sandboxDir = resolveSandboxDir(root);
-  const entries = readdirSync(sandboxDir);
-  if (entries.length !== 1 || entries[0] !== "README.md" || (statSync(sandboxDir).mode & 0o222) !== 0) {
-    throw new Error(`Harness wall violation: isolated T3 sandbox (${sandboxDir}) was modified or unlocked.`);
+  if (stageDir) assertReadOnly(join(stageDir,"papers"));
+  inspectSandbox(sandboxPath(root));
+  } catch (error) {
+    if (stageDir) retained.add(stageDir);
+    throw error;
   }
-  // Ensure process uuid import stays warm and available for unique probe traces if needed.
-  void randomUUID;
 };

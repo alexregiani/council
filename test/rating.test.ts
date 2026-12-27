@@ -118,3 +118,11 @@ test("an order is random to a reader and the same on a rerun", () => {
   assert.deepEqual(shuffle([1, 2, 3, 4, 5], "x"), shuffle([1, 2, 3, 4, 5], "x"));
   assert.ok(new Set(["a", "b", "c", "d", "e", "f"].map((seed) => shuffle([1, 2, 3], seed).join())).size > 2);
 });
+
+test("a material winner reversal can be held even without a formal veto",()=>{
+  const given=[gave("a","b",5),gave("a","c",9),gave("b","a",9),gave("b","c",6),gave("c","a",9),gave("c","b",10)];
+  const decision=decide({given,picks:picks({a:"c",b:"a",c:"b"})},criteria);
+  assert.equal(decision.order[0],"a");
+  assert.deepEqual(decision.sensitiveToBallot,{rater:"a",alternative:"b"});
+  assert.equal(decision.conflictedVeto,undefined);
+});

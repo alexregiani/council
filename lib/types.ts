@@ -30,6 +30,8 @@ export type RunnerState = {
   roleSeed: string;
   slots: { originalSeatId: string; activeSeatId: string; replacedReason?: string }[];
   triedBackups: string[];
+  contributors?: string[];
+  retryableBackups?: Record<string,number>;
   effectiveArbiterId?: string;
 };
 
@@ -85,6 +87,7 @@ export type SeatRigorTelemetry = {
 /** Deterministic check performed on exported deliverable artifacts (e.g., Dr=Cr journal balance, syntax, diff headers). */
 export type ArtifactCheck = {
   kind:
+    | "claim"
     | "journal_balance"
     | "code_syntax"
     | "patch_format"
@@ -219,7 +222,7 @@ export type SeatTelemetrySummary = {
   // Tribunal quality columns (null in Classic)
   issuesRaised: number | null;
   issuesAdopted: number | null;
-  adoptionPrecisionPct: number | null;
+  adoptionRatePct: number | null;
   quotesVerified: number | null;
   quoteVerifiedPct: number | null;
   rubricIndependence: number | null;
@@ -281,6 +284,8 @@ export type RunTelemetry = {
 
 /** Everything a council or tribunal needs, fixed when it starts and kept as run.json. */
 export type Run = {
+  claimPolicy?:string;
+  coverageHash?:string;
   experimentDigest?: string;
   dossierIdentity?: { contentSha256: string; indexSha256: string };
   requireAll?: boolean;
@@ -369,12 +374,13 @@ export type Result = {
   winner: string | null;
   close: boolean;
   tied?: boolean;
+  sensitiveToBallot?:{rater:string;alternative:string};
   conflictedVeto?: { beneficiary: string; displaced: string[] };
   stoppedEarly?: boolean;
   /** Best first. Scores are out of 100, from the other seats only. */
   standings: { seat: string; first: number; final: number; pickedBy: string[]; wrongFor: string[] }[];
   /** Whether every seat saw the others' conclusion as its own, before and after the confrontation. */
-  agreed: { first: boolean; final: boolean };
+  agreed: { first: boolean; final: boolean | null };
   rounds: { first: Round; final: Round };
   confrontation: { author: string; exchanges: Exchange[]; changes: string[] }[];
   disputed: { from: string; problem: string; reply: string; why: string }[];
@@ -537,9 +543,10 @@ export type SynthesisRepairFiling = {
 };
 
 export type SynthesisVerification = {
-  status: "verified" | "repaired" | "skipped" | "incomplete" | "pending_review";
+  status: "panel_approved" | "panel_repaired" | "skipped" | "incomplete" | "pending_review";
   reasons?: string[];
   checkedAnswerSha256?: string;
+  evidence?:{coverage:"complete"; assertionsChecked:number; assertionsPassed:number; humanAuthorized:false};
   finalReview?: { reviewers: number; approvals: number; unresolved: string[] };
   reviewers: number;
   approvals: number;
@@ -549,7 +556,7 @@ export type SynthesisVerification = {
 };
 
 export type TribunalIssueStatus =
-  | "CONSENSUS_VERIFIED"
+  | "PEER_SUPPORT"
   | "REFINED_CONSENSUS"
   | "REFINED_UNREVIEWED"
   | "UNREVIEWED"
@@ -571,6 +578,7 @@ export type TribunalIssue = {
   claim: string;
   evidence: string;
   initialRemedy: string;
+  currentRemedySha256?: string;
   currentRemedy: string;
   remedyEditedInR3: boolean;
   /** True when a 1-seat minority claim or challenge carries verified dossier proof against a majority stance. */
@@ -579,9 +587,9 @@ export type TribunalIssue = {
   currentConfidence: number;
   falsificationTest: string;
   triggeredBy?: string[];
-  crossExaminations: (CrossExamEntry & { reviewerSeat: string; reviewerAlias: string })[];
+  crossExaminations: (CrossExamEntry & { remedySha256?:string; reviewerSeat: string; reviewerAlias: string })[];
   rebuttal?: RebuttalEntry;
-  boardVotes: (ContestedVote & { voterSeat: string; voterAlias: string })[];
+  boardVotes: (ContestedVote & { remedySha256?:string; voterSeat: string; voterAlias: string })[];
   peerCounts: PeerStanceCounts;
   status: TribunalIssueStatus;
   supportScore: number;

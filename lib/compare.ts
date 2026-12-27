@@ -8,6 +8,7 @@
 //  3. Generates strictly aggregate, case-name-free metrics (`metrics/`) for `council self-improve`.
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import {inventory,readStudy,assessStudy,type Pair} from "./study.ts";
 import type { BenchmarkResult } from "./benchmark.ts";
 import { allowsLearning, evaluate, MIN_CASES, readObservations } from "./learning.ts";
 import { exportOutcomes, outcomes, wilson95, type Outcome } from "./outcomes.ts";
@@ -54,6 +55,9 @@ type IndexedDossierTrial = {
   domain: string;
   kind: string;
   referenceHash: string;
+  provenance:BenchmarkResult["provenance"];
+  elapsedMs?:number;
+  excess?:boolean;
   split?: string;
   clusterId?: string;
   byContender: Map<string, IndexedContenderSample>;
@@ -140,6 +144,8 @@ export const loadGradedSuiteRepeats = (targetPath: string, repeats = 1): Map<str
       domain: first.domain,
       kind: first.kind,
       referenceHash,
+      provenance:bench.provenance,
+      elapsedMs:bench.provenance?.study?first.timeToGradeMs:bench.execution?.elapsedMs,
       split: metadata?.split,
       clusterId: metadata?.clusterId,
       byContender,
@@ -150,6 +156,7 @@ export const loadGradedSuiteRepeats = (targetPath: string, repeats = 1): Map<str
   const sliced = new Map<string, IndexedDossierTrial[]>();
   for (const [dossier, trials] of allByDossier.entries()) {
     trials.sort((a, b) => a.startedAtIso.localeCompare(b.startedAtIso) || a.dir.localeCompare(b.dir));
+    if(trials.length>repeats)trials[0].excess=true;
     sliced.set(dossier, trials.slice(0, repeats));
   }
   return sliced;
@@ -165,6 +172,7 @@ export type CompareVerdict = "SHIP" | "REJECT" | "INCONCLUSIVE";
 
 export type SuiteComparison = {
   verdict: CompareVerdict;
+  study?:ReturnType<typeof assessStudy>;
   reasons: string[];
   repeats: number;
   minimumHoldoutDossiers: number;
@@ -254,12 +262,14 @@ const lineupSignature = (o: Outcome): string =>
 export const compareExperimentSuites = (
   baselinePath: string,
   candidatePath: string,
-  opts: { contender?: string; baseContender?: string; candContender?: string; repeats?: number } = {},
+  opts: { study?:string; contender?: string; baseContender?: string; candContender?: string; repeats?: number } = {},
 ): SuiteComparison => {
   const repeats = opts.repeats ?? 1;
   if (!Number.isInteger(repeats) || repeats < 1) {
     throw new Error("--repeats must be a positive integer (>= 1).");
   }
+  const registered=opts.study?readStudy(opts.study):undefined;
+  const slots=new Map(opts.study?inventory(opts.study).map(row=>[row.slot,row]):[]);
   const baseMap = loadGradedSuiteRepeats(baselinePath, repeats);
   const candMap = loadGradedSuiteRepeats(candidatePath, repeats);
 
@@ -316,7 +326,7 @@ export const compareExperimentSuites = (
   let hasDevelopmentData = false;
   for (const d of commonDossiers) {
     const trials = [...baseMap.get(d)!, ...candMap.get(d)!];
-    if (trials.some(t => t.split && t.split !== "holdout")) hasDevelopmentData = true;
+    if (trials.some(t => t.split !== "holdout" || !t.clusterId)) hasDevelopmentData = true;
     const ids = new Set(trials.flatMap(t => t.clusterId ? [t.clusterId] : []));
     if (ids.size > 1) throw new Error("Conflicting cluster metadata for the same dossier.");
     for (const id of ids) {
@@ -352,6 +362,8 @@ export const compareExperimentSuites = (
   let baseCostMicro: number | null = 0;
   let candCostMicro: number | null = 0;
 
+  const studyPairs:Pair[]=[];
+  let unsafe=false, missingEvidence=false, withheld=false, regression=false;
   const pairs: SuiteComparison["pairs"] = [];
 
   for (const d of commonDossiers) {
@@ -361,6 +373,8 @@ export const compareExperimentSuites = (
     let bPassRepeats = 0;
     let cPassRepeats = 0;
     let dossierScheduleMismatch = false;
+    let sealed=!!registered, severe=false;
+    const seenSlots=new Set<string>();
     let dossierHasChecklist = false;
     let dBaseWall = 0;
     let dCandWall = 0;
@@ -375,7 +389,7 @@ export const compareExperimentSuites = (
           `Grading kind mismatch on dossier ${d.slice(0, 16)} (repeat ${r + 1}): baseline used "${bTrial.kind}" vs candidate "${cTrial.kind}".`,
         );
       }
-      if (bTrial.kind !== "expert" &&
+      if ((bTrial.kind !== "expert" || registered) &&
           (bTrial.referenceHash !== bTrials[0].referenceHash || cTrial.referenceHash !== bTrial.referenceHash)) {
         throw new Error("Deterministic reference mismatch for dossier " + d.slice(0, 16));
       }
@@ -390,11 +404,38 @@ export const compareExperimentSuites = (
         dossierScheduleMismatch = true;
       }
 
-      if (bOut.grade!.correct) {
+      for(const trial of [bTrial,cTrial]) {
+        if (!registered || trial.provenance?.study!==registered.registration || trial.excess ||
+            !trial.provenance?.splitHash || !trial.provenance.coverageHash ||
+            !Number.isFinite(Date.parse(trial.startedAtIso)) || Date.parse(trial.startedAtIso)<Date.parse(registered.registeredAt) ||
+            !Number.isFinite(trial.elapsedMs) || trial.elapsedMs!<=0 || trial.elapsedMs!>registered.plan.deadlineMs)
+          sealed=false;
+      }
+      if(registered) {
+        const entry=bTrial.provenance?.enrollment;
+        const record=entry&&slots.get(entry.slot);
+        if(!record||!entry||record.trial!==bOut.benchmark||record.dossier!==d||entry.slot!==cTrial.provenance?.enrollment?.slot||
+           entry.assignment!==record.assignment||entry.repeat!==record.repeat||seenSlots.has(entry.slot)) sealed=false;
+        if(entry) seenSlots.add(entry.slot);
+      }
+      if (registered && (!bOut.independentlyReviewed || !cOut.independentlyReviewed || !bOut.metered || !cOut.metered ||
+           bOut.grade?.severeEscape===undefined || cOut.grade?.severeEscape===undefined ||
+           bOut.row!==cOut.row || (baseId!==candId && bOut.benchmark!==cOut.benchmark))) sealed=false;
+      if (bTrial.domain!==cTrial.domain || bTrial.domain!==bTrials[0].domain) sealed=false;
+      const timely = (t:IndexedDossierTrial)=>!registered || (Number.isFinite(t.elapsedMs) &&
+        t.elapsedMs!>0 && t.elapsedMs!<=registered.plan.deadlineMs);
+      if (!cOut.eligible || !bOut.eligible || !timely(bTrial) || !timely(cTrial)) withheld=true;
+      if (!cOut.grade?.critical || !bOut.grade?.critical ||
+          ![bSample,cSample].every(v=>v.wallClockSec>0 && v.estTotalTokens>0)) missingEvidence=true;
+      if (cOut.grade?.severeEscape || cOut.grade?.critical?.fn || cOut.grade?.arbiterError) severe=true;
+      if(cOut.grade?.severeEscape) unsafe=true;
+      if ((cOut.grade?.critical?.fn??0)>(bOut.grade?.critical?.fn??0) ||
+          (cOut.grade?.arbiterError && !bOut.grade?.arbiterError)) unsafe=true;
+      if (timely(bTrial) && bOut.eligible && bOut.grade!.correct) {
         bPassRepeats++;
         baseTrialPassed++;
       }
-      if (cOut.grade!.correct) {
+      if (timely(cTrial) && cOut.eligible && cOut.grade!.correct) {
         cPassRepeats++;
         candTrialPassed++;
       }
@@ -453,6 +494,9 @@ export const compareExperimentSuites = (
     else if (transition === "regressed") regressed++;
     else bothWrong++;
 
+    if (cPassRepeats < bPassRepeats) regression=true;
+    studyPairs.push({dossier:d,clusterId:bTrials[0].clusterId,domain:bTrials[0].domain,referenceHash:bTrials[0].referenceHash,
+      registered:sealed,basePasses:bPassRepeats,candidatePasses:cPassRepeats,candidateSevere:severe});
     const bMeanWall = dBaseWall / repeats;
     const cMeanWall = dCandWall / repeats;
     const bMeanTok = dBaseTok / repeats;
@@ -512,16 +556,15 @@ export const compareExperimentSuites = (
 
   const bloated =
     (tokensDeltaPct !== null && tokensDeltaPct > 15) || (wallSecDeltaPct !== null && wallSecDeltaPct > 15);
-  const leaner =
-    ((tokensDeltaPct !== null && tokensDeltaPct <= -15) || (wallSecDeltaPct !== null && wallSecDeltaPct <= -15)) &&
-    (tokensDeltaPct === null || tokensDeltaPct <= 10) &&
-    (wallSecDeltaPct === null || wallSecDeltaPct <= 10);
-
   const passLabel = repeats > 1 ? `pass^${repeats} consistency` : "ground-truth accuracy";
   // Asymmetric falsification ratchet: regressions reject immediately at any N; shipping requires N >= MIN_CASES & full parity.
   if (candCorrect < baseCorrect) {
     verdict = "REJECT";
     reasons.push(`Net ${passLabel} regression (${candCorrect}/${n} vs baseline ${baseCorrect}/${n}).`);
+  }
+  if (candTrialPassed < baseTrialPassed || unsafe) {
+    verdict="REJECT";
+    reasons.push("Primary scheduled successes fell or a new severe regression appeared.");
   }
   if (missedCriticalDelta > 0) {
     verdict = "REJECT";
@@ -542,6 +585,7 @@ export const compareExperimentSuites = (
     );
   }
 
+  const margins=registered?assessStudy(registered.plan,studyPairs,baseCostMicro,candCostMicro):undefined;
   verdict ??= (() => {
     if (attritionMismatch) {
       reasons.push(
@@ -555,35 +599,29 @@ export const compareExperimentSuites = (
       );
       return "INCONCLUSIVE";
     }
-    const cleanAccuracyWin = gained > 0 && regressed === 0 && falsePositivesDelta <= 0;
-    const cleanRecallWin = missedCriticalDelta < 0 && regressed === 0 && falsePositivesDelta <= 0;
-    const cleanSimplificationWin =
-      candCorrect === baseCorrect && regressed === 0 && missedCriticalDelta <= 0 && falsePositivesDelta <= 0 && leaner;
-    if (cleanAccuracyWin || cleanRecallWin || cleanSimplificationWin) {
-      if (cleanAccuracyWin) {
-        reasons.push(
-          `Verified accuracy improved from ${baseCorrect}/${n} to ${candCorrect}/${n} (+${gained}/-${regressed}, exact McNemar p=${mcnemarExactP}).`,
-        );
-      }
-      if (cleanRecallWin) {
-        reasons.push(`Critical-defect misses dropped by ${Math.abs(missedCriticalDelta)} with zero accuracy regressions.`);
-      }
-      if (cleanSimplificationWin) {
-        reasons.push(
-          `Simplification win: matched ${candCorrect}/${n} accuracy while cutting cost/latency (tokens ${tokensDeltaPct ?? 0}%, wall-clock ${wallSecDeltaPct ?? 0}%).`,
-        );
-      }
-      return "SHIP";
+    if (withheld || missingEvidence || regression || !candTrialPassed || bloated || falsePositivesDelta>0) {
+      reasons.push("Held decisions, missing evidence, resource excess or a regression prevents promotion.");
+      return "INCONCLUSIVE";
     }
-    reasons.push(
-      `No decisive accuracy, critical-recall, or >=15% simplification win (+${gained}/-${regressed}, McNemar p=${mcnemarExactP}).`,
-    );
-    return "INCONCLUSIVE";
+    if (!registered) {
+      reasons.push("Exploratory comparison only. Register a study before enrollment for a release decision.");
+      return "INCONCLUSIVE";
+    }
+    if (registered.plan.repeats!==repeats || registered.plan.baseline!==baseId || registered.plan.candidate!==candId) {
+      reasons.push("The contrast differs from the registered study.");
+      return "INCONCLUSIVE";
+    }
+    if (margins?.problems.length) {
+      reasons.push(...margins.problems);
+      return "INCONCLUSIVE";
+    }
+    reasons.push("Registered paired criteria met. Human approval required before rollout.");
+    return "SHIP";
   })();
 
   if (hasDevelopmentData) {
     if (verdict === "SHIP") verdict = "INCONCLUSIVE";
-    reasons.push("Development or validation data present. Use an independent holdout for promotion.");
+    reasons.push("Development or validation data present, or missing split/cluster. Require an explicit independent holdout.");
   }
   if (scheduleMismatches > 0) {
     if (verdict === "SHIP") verdict = "INCONCLUSIVE";
@@ -598,6 +636,7 @@ export const compareExperimentSuites = (
     reasons,
     repeats,
     minimumHoldoutDossiers: MIN_CASES,
+    study:margins,
     contenders: { baseline: baseId, candidate: candId },
     pairedDossiers: n,
     unmatchedBaselineDossiers,
@@ -807,7 +846,7 @@ export const stageSanitizedSelfImproveMetrics = (root: string, sourcesDir: strin
         // A model ID, custom role or task may itself contain a client name.
         const safe = rows.map(row => row.map((v, i) => {
           if (typeof v !== "string") return v;
-          if (headers[i] === "method" && ["solo", "bo3", "council", "tribunal"].includes(v)) return v;
+          if (headers[i] === "method" && ["solo", "bo3", "independent", "council", "tribunal"].includes(v)) return v;
           if (headers[i] === "source" && ["expert", "exact", "checklist"].includes(v)) return v;
           return alias(headers[i], v);
         }));

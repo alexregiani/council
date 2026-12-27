@@ -8,18 +8,18 @@ const fenced = (letter: string, answer: string, tag = "answer"): string =>
 
 const criticism = ({ quote, problem, serious }: Problem, answer: string): string =>
   [
-    quote === "" ? "About something missing." : `About: "${quote}"${says(answer, quote) ? "" : " (The answer does not say this.)"}`,
-    problem,
+    quote === "" ? "About something missing." : `About: "${fenced("peer",quote,"excerpt")}"${says(answer, quote) ? "" : " (The answer does not say this.)"}`,
+    fenced("peer",problem,"critique"),
     serious ? "Marked as serious." : "",
   ]
     .filter(Boolean)
     .join("\n");
 
-const reply = ({ criticism: is, reply: words }: Reply): string => `The author says this is ${is}: ${words}`;
+const reply = ({ criticism: is, reply: words }: Reply): string => `The author says this is ${is}: ${fenced("peer",words,"reply")}`;
 
 /** A heading with a list under it, or nothing when there is nothing to list. */
 const bullets = (heading: string, lines: string[]): string[] =>
-  lines.length === 0 ? [] : [`${heading}\n\n${lines.map((line) => `- ${line}`).join("\n")}`];
+  lines.length === 0 ? [] : [`${heading}\n\n${lines.map((line) => `- ${fenced("peer",line,"note")}`).join("\n")}`];
 
 export type Shown = {
   letter: string;

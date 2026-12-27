@@ -336,24 +336,23 @@ test("self-improve snapshots Council codebase safely (including SKILL.md, exclud
   const runCli = (...args: string[]) =>
     spawnSync(process.execPath, [join(root, "bin", "council.ts"), ...args], { env, encoding: "utf8" });
 
+  separateArbiter(root);
   const dry = runCli("self-improve", "--dry-run", "--focus", "Reduce token spend by 30%");
   assert.equal(dry.status, 0, dry.stderr);
   const dryJson = JSON.parse(dry.stdout);
   assert.equal(dryJson.web, true);
-  assert.match(dryJson.nextCommand, /--rotation balanced/);
-  const planFromNext = runCli("plan", "self-improve", "--mode", "tribunal", "--preset", "self-improve", "--rotation", "balanced", "--web");
-  assert.equal(planFromNext.status, 0, planFromNext.stderr);
-  assert.ok(existsSync(join(root, "cases", "self-improve", "sources", "lib", "council.ts")));
-  assert.ok(existsSync(join(root, "cases", "self-improve", "sources", "SKILL.md")));
-  assert.ok(!existsSync(join(root, "cases", "self-improve", "sources", "cases")));
-  assert.match(readFileSync(join(root, "cases", "self-improve", "case.md"), "utf8"), /Reduce token spend by 30%/);
-
-  const live = runCli("self-improve", "--failover");
+  assert.equal(dryJson.rotation,"strict");
+  assert.ok(dryJson.sources.includes("SKILL.md"));
+  assert.ok(!existsSync(join(root,"cases","self-improve")));
+  const live = runCli("self-improve","--focus","Reduce token spend by 30%","--failover");
   assert.equal(live.status, 0, live.stderr);
   assert.match(live.stdout, /The adversarial tribunal has finished "Council Self-Improvement & Protocol Evolution Audit"/);
   const runDir = join(root, "cases", "self-improve", "runs", readdirSync(join(root, "cases", "self-improve", "runs"))[0]);
   const indexMd = readFileSync(join(runDir, "dossier", "INDEX.md"), "utf8");
   assert.match(indexMd, /files\/SKILL\.md/);
+  assert.match(indexMd,/files\/lib\/council\.ts/);
+  assert.doesNotMatch(indexMd,/secret-client/);
+  assert.match(readFileSync(join(runDir,"dossier","case.md"),"utf8"),/Reduce token spend by 30%/);
   const saved = JSON.parse(readFileSync(join(runDir, "result.json"), "utf8"));
   assert.equal(saved.preset, "self-improve");
   assert.ok(Object.values(saved.roles).some((r: any) => /SOTA Multi-Agent Research/.test(r.title)));

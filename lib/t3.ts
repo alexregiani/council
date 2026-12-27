@@ -1,5 +1,6 @@
 // Puts a question to an AI through T3 Code's own thread commands. Each AI keeps one thread for the
 // whole council, which anyone can open in T3 Code and read along.
+import { admit, type TurnContext } from "./control.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
@@ -105,18 +106,26 @@ export const inspectThreadMeta = async (
   }
 };
 
-const ensuredSandboxProjects = new Set<string>();
-
-/** Register the isolated outside-repo sandbox project in T3 once per process before starting child threads. */
-const ensureSandboxProject = async (sandboxDir: string): Promise<void> => {
-  if (ensuredSandboxProjects.has(sandboxDir)) return;
-  try {
-    await data(["thread", "list", "--project", sandboxDir], "", 15_000);
-  } catch {
-    await t3(["project", "add", "--title", "Council Sandbox", sandboxDir], "", 15_000);
-    await data(["thread", "list", "--project", sandboxDir], "", 15_000);
-  }
-  ensuredSandboxProjects.add(sandboxDir);
+const registrations = new Map<string,Promise<void>>();
+const ensureSandboxProject = (path:string) => {
+  const existing = registrations.get(path);
+  if (existing) return existing;
+  const list = () => data(["thread","list","--project",path],"",15_000);
+  const ready = (async()=>{
+    try { await list(); }
+    catch (error) {
+      if (!/(unknown project|no .*project|project.*(?:not found|unknown|missing|not registered|does not exist))/i.test(String(error))) throw error;
+      try { await t3(["project","add","--title","Council Sandbox",path],"",15_000); }
+      catch (e) {
+        // Some T3 versions report successful additions as plain text.
+        if (!/added project|already exists/i.test(String(e))) throw e;
+      }
+      await list();
+    }
+  })();
+  registrations.set(path,ready);
+  ready.catch(()=>registrations.delete(path));
+  return ready;
 };
 
 /** Asks in the AI's thread, or in a new one, and waits for a result that fits `schema`. */
@@ -127,20 +136,28 @@ export const ask = async <A>(
   brief: string,
   schema: Schema,
   thread?: string,
-  begin?: (operation: "start" | "send", continuation: boolean, message: string) => (outcome: string) => void,
+  begin?: (operation: "start" | "send", continuation: boolean, message: string, dispatchId?:string) => (outcome: string) => void,
+  context?:TurnContext,
 ): Promise<Submission<A>> => {
+  const gateway=!!process.env.COUNCIL_GATEWAY;
   const sandboxDir = resolveSandboxDir(root);
   const file = join(tmpdir(), `council-${randomUUID()}.json`);
   writeFileSync(file, JSON.stringify(schema));
   const waiting = ["--output-schema", file, "--wait"];
   const dispatch = async (args: string[], message: string, continuation = false) => {
-    const end = begin?.(args[1] === "start" ? "start" : "send", continuation, message);
+    if(!context) throw new Error("Dispatch requires a run budget.");
+    const admission=admit(context,seat,message);
+    const end = begin?.(args[1] === "start" ? "start" : "send", continuation, message,admission.id);
     let outcome = "transport_error";
     try {
-      const turn = await data<Turn>(args, message);
+      const turn = gateway
+        ? await admission.invoke<Turn>({schema,thread:args[1]==="start"?null:args[2]})
+        : await data<Turn>(args, message, Math.max(1,Math.min(3600000,admission.deadline-Date.now())));
       outcome = turn.status === "completed" && turn.output === undefined ? "missing_output" : turn.status;
       return turn;
     } finally {
+      try {admission.close(outcome);}
+      catch(error) {end?.("control_error");throw error;}
       end?.(outcome);
     }
   };
@@ -148,7 +165,7 @@ export const ask = async <A>(
     dispatch(["thread", "send", to, "-", ...waiting], message, continuation);
   const options = Object.entries(seat.options).flatMap(([id, value]) => ["--option", `${id}=${value}`]);
   const start = async () => {
-    await ensureSandboxProject(sandboxDir);
+    if(!gateway) await ensureSandboxProject(sandboxDir);
     return dispatch(
       ["thread", "start", sandboxDir, "-", "--title", title, "--provider", seat.instance, "--model", seat.model, ...options, ...waiting],
       brief,
@@ -159,12 +176,13 @@ export const ask = async <A>(
     for (let more = 0; turn.status !== "completed" || turn.output === undefined; more++) {
       // Never spend two more turns asking an exhausted account to continue.
       if (turn.status === "interrupted" || turn.status === "cancelled") throw new Error("someone stopped it.");
-      const failure = await providerFailure(turn);
+      const failure = gateway ? turn.error : await providerFailure(turn);
       if (failure) throw new Error(failure);
+      if (turn.status === "failed") throw new Error(turn.error || "T3 turn failed before a result. Reconcile before retrying.");
       if (more === 2) throw new Error(turn.error ?? "it ended its turn twice without a result.");
       turn = await send(turn.threadId, turn.status === "waiting" ? nobody : resume, true);
     }
-    const threadMeta = await inspectThreadMeta(turn.threadId);
+    const threadMeta = gateway ? undefined : await inspectThreadMeta(turn.threadId);
     return { thread: turn.threadId, value: turn.output as A, ...(threadMeta ? { threadMeta } : {}) };
   } finally {
     rmSync(file, { force: true });
@@ -173,5 +191,6 @@ export const ask = async <A>(
 
 /** Fails with T3 Code's own words when it is not running or does not know the project. */
 export const checkT3 = async (root: string): Promise<void> => {
+  if(process.env.COUNCIL_GATEWAY) return;
   await data(["thread", "list", "--project", root], "", 15_000);
 };

@@ -162,7 +162,7 @@ test("a four-family tribunal dispatches three reviewers and a distinct xAI judge
   const result = council(...args);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(calls().filter(c => c.verb === "start").map(c => c.model).sort(),
-    ["claude-haiku-5-5", "gemini-4-hydrogen", "gpt-6-luna", "grok-test-mid"]);
+    ["claude-haiku-5-5", "claude-haiku-5-5", "gemini-4-hydrogen", "gemini-4-hydrogen", "gpt-6-luna", "gpt-6-luna", "grok-test-mid"]);
   const tel = JSON.parse(readFileSync(join(run(), "telemetry.json"), "utf8"));
   const judge = tel.steps.find((s: { step: string }) => s.step === "4-arbiter");
   assert.equal(judge.modelFamily, "xai");
@@ -202,7 +202,7 @@ test("quota during cross-examination or verification cannot remove a high-risk r
   const first = council("start", "trip", "--mode", "tribunal", "--preset", "lawyers", "--failover");
   assert.equal(first.status, 1, first.stdout);
   assert.match(first.stderr, /2-crossexam/);
-  writeFileSync(join(root, "down"), 'thread-of-gpt.*"checkedSummary"');
+  writeFileSync(join(root, "down"), 'gpt.*"checkedSummary"');
   const second = council("resume", "trip");
   assert.equal(second.status, 1, second.stdout);
   assert.match(second.stderr, /verification incomplete/);
@@ -212,8 +212,8 @@ test("quota during cross-examination or verification cannot remove a high-risk r
   assert.equal(done.status, 0, done.stderr);
   const result = JSON.parse(readFileSync(join(run(), "result.json"), "utf8"));
   assert.equal(result.verification.reviewers, 3);
-  assert.equal(result.verification.status, "verified");
-  assert.equal(calls().filter(c => c.verb === "start").length, 4);
+  assert.equal(result.verification.status, "pending_review");
+  assert.equal(calls().filter(c => c.verb === "start").length, 8);
   assert.equal(result.telemetry.summary.failedCalls, 2);
 });
 
@@ -258,12 +258,11 @@ test("calibration uses matched seeds and frozen judges, no training until every 
   assert.equal(complete.status, 0, complete.stderr);
   assert.equal(calls().slice(before).filter(c => c.verb === "start").length, 1);
   const info = JSON.parse(council("router").stdout);
-  assert.equal(info.observations, 1);
-  assert.equal(info.groups[0].stats.length, 3);
+  assert.ok(existsSync(join(dir, "observation.json")));
+  assert.equal(info.observations, 0, "Unassigned cases cannot train the router");
   const preview = JSON.parse(council("plan", "trip", "--mode", "tribunal", "--preset", "design").stdout);
-  assert.equal(preview.decision.evidence.cases, 1);
+  assert.equal(preview.decision.evidence.cases, 0);
   assert.equal(preview.decision.source, "rules");
-  assert.equal(preview.decision.evidence.segment.key, info.groups[0].segment.key);
   assert.equal(JSON.parse(council("plan", "trip").stdout).decision.evidence.cases, 0);
 });
 
@@ -414,9 +413,9 @@ test("T3 continuations, calendar Gantt and trial attrition survive export withou
   assert.equal(failed.status, 1);
   const raw = load(join(run(), "steps/telemetry-raw.json"));
   assert.equal(raw.steps.length, 3);
-  assert.equal(raw.dispatches.length, 5);
+  assert.equal(raw.dispatches.length, 3);
   assert.equal(raw.dispatches.length, calls().filter(c => ["start", "send"].includes(c.verb)).length);
-  assert.equal(raw.dispatches.filter((d: {reason: string}) => d.reason === "continuation").length, 2);
+  assert.equal(raw.dispatches.filter((d: {reason: string}) => d.reason === "continuation").length, 0);
   rmSync(join(root, "down"));
   const started = council("start", "trip");
   assert.equal(started.status, 0, started.stderr);
@@ -437,17 +436,21 @@ test("T3 continuations, calendar Gantt and trial attrition survive export withou
   writeFileSync(join(normal, "result.json"), JSON.stringify(result));
   rmSync(join(normal, "telemetry.json"));
   rmSync(join(normal, "steps/telemetry-raw.json"));
+  // Removing archived evidence is a quarantine event. An actual legacy report
+  // without a modern run manifest is a separate, explicitly unmeasured case.
+  mkdirSync(join(parent,"legacy"));
+  writeFileSync(join(parent,"legacy","result.json"), JSON.stringify(result));
   mkdirSync(join(parent, "broken"));
   writeFileSync(join(parent, "broken/result.json"), "{");
   const stats = aggregateWorkspaceStats(root);
-  assert.equal(stats.runsCount, 3);
-  assert.deepEqual(stats.trialCounts, { failed: 1, completed: 1, invalid: 1 });
+  assert.equal(stats.runsCount, 4);
+  assert.deepEqual(stats.trialCounts, { failed: 1, completed: 1, invalid: 2 });
   const book = XLSX.read(readFileSync(join(stats.outDir, "all-metrics.xlsx")));
   const rows = XLSX.utils.sheet_to_json<{status:string; provenance:string; est_input_tokens?:number}>(book.Sheets.AllRuns);
   assert.match(rows.find(r => r.status === "completed")!.provenance, /legacy/);
   assert.ok(rows.every(r => r.est_input_tokens === undefined));
   assert.equal(XLSX.utils.sheet_to_json(book.Sheets.AllSteps).length, 0);
-  assert.equal(XLSX.utils.sheet_to_json(book.Sheets.Dispatches).length, 5);
+  assert.equal(XLSX.utils.sheet_to_json(book.Sheets.Dispatches).length, 3);
 });
 
 test("partial workbook blocks an experiment before any AI dispatch", t => {
@@ -581,9 +584,8 @@ test("offline benchmark preview, held-out judge, exact-key seal and immutable hu
       costMicroUsd: 1000000,
       critical: { tp: 2, fn: 0, fp: 1, tn: 2 },
     });
-    for (const k of Object.keys(item.roles)) item.roles[k] = true;
-    if (item.work.some((s: { role: string }) => s.role === "arbiter"))
-      Object.assign(item, { arbiterError: false, overturned: false });
+    assert.deepEqual(item.roles, {});
+    assert.deepEqual(item.work, []);
   }
   const original = review.items[0].answer;
   review.items[0].answer = "edited";
@@ -600,7 +602,7 @@ test("offline benchmark preview, held-out judge, exact-key seal and immutable hu
   const book = XLSX.read(readFileSync(join(metrics.outDir, "all-metrics.xlsx")));
   const costs = XLSX.utils.sheet_to_json<{ total_usd_per_correct: number }>(book.Sheets.TrialCosts);
   assert.equal(costs[0].total_usd_per_correct, 2);
-  assert.match(readFileSync(join(metrics.outDir, "role-performance.csv"), "utf8"), /arbiter,expert/);
+  assert.match(readFileSync(join(metrics.outDir, "role-performance.csv"), "utf8"), /arbiter,expert,1,1,0,0,/);
   assert.equal(calls().length, before);
   const keyRun = council("benchmark", "trip", "--methods", "solo", "--judge-order", "single");
   assert.equal(keyRun.status, 0, keyRun.stderr);
@@ -646,7 +648,7 @@ test("an interrupted reversed pass resumes only its missing judge with a frozen 
   const result = load(join(dir, "benchmark.json"));
   assert.deepEqual(result.allocation, before);
   assert.equal(result.judgeSummaries.length, 1);
-  assert.equal(calls().filter((c) => c.verb === "send").length, 2);
+  assert.equal(calls().filter((c) => c.verb === "send").length, 0);
   assert.equal(result.execution.t3Turns, calls().filter((c) => ["start", "send"].includes(c.verb)).length);
   const preview = council(...command, "--dry-run");
   assert.equal(JSON.parse(preview.stdout).allocation.index, 2);

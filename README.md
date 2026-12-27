@@ -2,6 +2,8 @@
 
 Council runs a multi-provider review inside **T3 Code**. Reviewers work from a shared dossier, challenge each other's drafts and return a report with objections and checks. Use qualified human review before acting on legal, financial or other consequential recommendations.
 
+**Live use is restricted.** Consequential work, benchmarks, calibration and self-improvement require an isolated, metered gateway. A regular full-access T3 session does not supply that boundary. Start with local tests or a preview. Read [live execution and registered studies](./OPERATIONS.md) before enabling providers. Council cannot authorize a payment, contract, deployment or campaign. Read the [security and data handling policy](./SECURITY.md) before using any private materials.
+
 ## Quick Start
 
 ### Prerequisites
@@ -14,7 +16,7 @@ Council runs a multi-provider review inside **T3 Code**. Reviewers work from a s
 ```sh
 git clone https://github.com/alexregiani/council.git
 cd council
-npm install
+npm ci
 npm test
 ```
 
@@ -24,10 +26,10 @@ npm test
    ```sh
    mkdir -p cases/my-case/sources
    # Add your task in cases/my-case/case.md (starting with "# Short Title")
-   # Drop any Word, Excel, PDF, CSV, image, or code files into cases/my-case/sources/
-   node bin/council.ts plan my-case --mode tribunal --preset lawyers
-   # For a strict three-reviewer tribunal, configure a fourth family before starting.
-   node bin/council.ts start my-case --mode tribunal --preset lawyers --failover
+   # Add source documents and review any coverage warnings.
+   node bin/council.ts plan my-case
+   # Only use public, low-risk material with ordinary full-access T3 workers.
+   node bin/council.ts start my-case
    ```
    Keep `cases/` private. Git ignores its contents. T3 agents may have access to other local files and connectors.
 
@@ -81,7 +83,7 @@ council router
 council plan homepage-b --mode tribunal --preset design
 ```
 
-Calibration spends provider quota on two or three full panels and a round of blind judging. Run it explicitly on representative cases with frozen sources. Each tier gets the same dossier, role assignments and alias seed. Fixed judges from at least two recognized families see shuffled anonymous entries. Every judge must finish. A per-case report and measurements live in `cases/<case>/calibrations/<stamp>/`. Ordinary panel votes and unrelated solo benchmarks never count as training data.
+Calibration spends provider quota on two or three full panels and a round of blind judging. Run it explicitly on representative cases with frozen sources. Each tier gets the same dossier, role assignments and alias seed. Fixed judges from at least two recognized families see shuffled anonymous entries. Every judge must finish. A per-case report and measurements live in `cases/<case>/calibrations/<stamp>/`. Only sealed, explicitly private development trials with at least two outside judge families and no contributing judges feed the shadow router. Ordinary panel votes and unrelated solo benchmarks never count as training data.
 
 The router groups experiments by mode, preset, task, risk, responsibility, difficulty, model profiles and settings. The first completed run for each unique dossier determines the means. Repeated trials retain critical flags, blocked outcomes and worst-case quality. `council router` exports `cases/_metrics/routing.csv`.
 
@@ -154,13 +156,13 @@ The strict tribunal plan rotates three reviewers and one arbiter. The strict ben
 
 ## Two Modes in One Project
 
-### 1. Classic Council (`council` — Default, Best Answer Wins)
+### 1. Classic Council
 Best for decisions, plans, writing, or open-ended problems:
-1. **Shared files** are staged once. `coverage.json` stores full SHA-256 digests of the contents and index. The eight-character context ID is a display aid.
+1. Council freezes a common dossier. Each turn receives a fresh view of the dossier and its assigned papers. The short context ID is for display. Full digests bind stored inputs and checkpoints.
 2. **Alone:** Each AI does the whole task independently.
 3. **Peer rating** adjusts for differences in rater severity. Correctness counts for half. A rating below 5/10 for correctness requires a serious defect (and a verbatim quote match whenever text is quoted) and puts a draft behind clean drafts—unless the top seat reached #1 solely via its own uncorroborated veto against higher-scoring rivals (`conflictedVeto` + `SABOTAGE_OR_SELF_BIAS_ALERT`), which withholds automatic victory for human review. Two eligible drafts can tie. An all-disqualified panel returns no winner.
 4. **Confrontation & improvement:** Each answers every criticism and improves.
-5. **Re-rating + Fix/Confirm veto:** Serious flaws left in the winner get one targeted fix that peers can veto if it breaks anything.
+5. Peers can veto a targeted correction. An equal result, a material conflicted veto, a failed check or a consequential task can leave the decision to a human.
 
 ### 2. Adversarial Tribunal (`--mode tribunal` — Orthogonal Specialists + Blackboard Synthesis)
 Best for **3 lawyers revising a contract**, **3 accountants auditing numbers**, **3 engineers red-teaming an implementation**, or **any custom specialist panel** where combining the best surviving fixes beats picking one draft:
@@ -168,8 +170,8 @@ Best for **3 lawyers revising a contract**, **3 accountants auditing numbers**, 
 1. **Blind discovery under orthogonal roles (up to 12 findings/seat):** 17 built-in presets across core domains (`lawyers`, `accountants`, `implementation`, `strategy`), product & engineering delivery (`discovery`, `rescue`, `ai-workflow`, `devops`), growth/advertising/copy/design (`agency`, `outbound`, `design`, `brand`), studio deal/ops/governance gates (`proposal`, `consistency`, `cross-border`), and meta/custom (`self-improve`, `custom`) — or bespoke `--role` seats, with optional `--assign gpt=hunter --assign claude=copywriter --assign gemini=artdirector` or `--pin-roles` to match specific models to specific strengths.
 2. **Anonymized grounded cross-examination:** Every peer claim is cross-examined as `challenge`, `strengthen`, or `verify` (requiring dossier proof for every stance) plus a **second-order conflict hunt**.
 3. **Selective evidence-gated rebuttal:** Authors defend, refine, or concede contested claims with concrete proof, vote on Round-2 conflicts, and file non-negotiable dissents.
-4. **Arbitration** asks a fresh thread to weigh evidence, identify decisions requiring a human and synthesize the draft. A separate thread can use the same model family as a reviewer.
-5. **Final review** runs even with zero adopted findings. One repair is allowed. Reviewers recheck the revised draft in fresh threads and must quote evidence for each fix. A skipped check, insufficient coverage, unchanged repair, unresolved defect, failed export check or outstanding human decision blocks successful verification. A completed process may report `pending_review`.
+4. **Arbitration** asks a fresh thread to weigh evidence, identify decisions requiring a human and synthesize the draft. Consequential work requires a separate recognized arbiter family.
+5. Reviewers check the synthesis in fresh conversations, with one repair allowed. `panel_approved` and `panel_repaired` record a panel judgment. `pending_review` requires human attention. Named independent assertions have separate results. No status grants business authority.
 
 ## Benchmark analysis and independent grading
 
@@ -186,13 +188,13 @@ council grade my-case --run <benchmark-stamp> --review /private/completed-review
 council stats
 ```
 
-The first command creates a private `review-template.json` with opaque entries, source findings and answer fingerprints. A qualified independent reviewer fills a copy. Supply `reviewer`, `source` and `independent: true`, then set Boolean `correct` and nonempty `evidence` for every answer. Keep the text and identifier fields unchanged. A human must confirm independence and the validity of the answer key. The software cannot verify these attestations. Protect the template like the original case. Text and role clues can still reveal authorship.
+The first command creates an answer-only template with opaque IDs and answer digests. Keep the rubric and completed labels outside the model workspace. Supply one grading source per trial. Use the [paired review process](./OPERATIONS.md#blind-review) for confirmatory grading.
 
-- Optionally grade each role with a Boolean in `roles`. Leave an unknown assessment null. An arbiter error means a material mistake in the arbiter's ruling. An overturn means a human changed that decision. Record them separately with `arbiterError` and `overturned` on tribunal entries.
+- Keep method, roles, internal findings and costs hidden while judging answers. Unknown role quality stays blank.
 - For a predeclared checklist of critical errors, supply `critical` with integer `tp`, `fn`, `fp` and `tn` counts. Every scored entry must use the same set of positive and negative checks. Detection is TP / (TP + FN). False-positive rate is FP / (FP + TN).
 - Optional `costMicroUsd` is each contender's actual production charge including retries, in millionths of USD. Enter `judgeCostMicroUsd` once for all judging. TrialCosts divides the full measured spend by the count independently correct. Missing bills or zero correct answers leave the ratio blank. Include charges from failed trials separately when reporting total program spend.
 
-For a programmatic planted-defect, clean-control, and missing-fact escalation manifest, use `--checklist /private/keys/<case>.checklist.json`. A checklist verifies `positiveChecks` (`mustMatchAll`, `mustMatchAny`, `mustNotMatchInDeliverable` -> `tp` / `fn`), `negativeChecks` (`falseAlarmPatterns` -> `fp` / `tn`), `escalation` (`"required" | "forbidden" | "optional"`), and deterministic `exportVerifiedArtifacts` invariants. Use `council seed-evals --keys-dir /private/council-pilot-keys` to generate the 12-case 4-track synthetic pilot pack (`contracts`, `accounting`, `tax`, `implementation` × `clean`, `planted_trap`, `missing_fact`) with sealed checklists stored strictly outside the repository and T3 sandbox.
+A checklist scores the final deliverable, including any required escalation and journal entries. Phrase matching can miss contradictions and alternate wording. Treat public fixtures and text matches as regression checks only.
 
 For an exact full-text task, use `--key /private/key.json` instead of `--review`. The JSON object requires `reviewer`, `source`, `independent: true`, `contentSha256` from the preview and a nonempty `expected` string. Comparison trims outer whitespace only. Prepare keys before running the models and keep them outside their accessible environment. Only one grade may be imported per completed, sealed trial. Older benchmarks without seals remain descriptive.
 
@@ -209,7 +211,7 @@ council seed-evals --keys-dir /private/pilot-keys
 council benchmark pilot-contract-trap --methods solo,bo3,council,tribunal --arm-order shuffled --dry-run
 ```
 
-Remove `--dry-run` to run the benchmark. Grade each completed attempt using its timestamp. The examples below assume you have archived the graded baseline case directories with their `benchmarks/` directories intact. For `--repeats 3`, run and grade each case three separate times.
+For a metered experiment configure the gateway first. The examples below assume archived, graded trial directories and independently reviewed candidate code.
 
 ```sh
 council grade pilot-contract-trap --run <stamp> --checklist /private/pilot-keys/pilot-contract-trap.checklist.json
@@ -217,33 +219,33 @@ council compare /private/baseline-cases /private/candidate-cases --contender adv
 council evolve-check /path/to/fresh-worktree --baseline /private/baseline-cases --keys-dir /private/pilot-keys --contender adversarial-tribunal --repeats 3
 ```
 
-**Study design.** All 12 synthetic cases and scoring rules are public. Use them to test procedures. Their simulated split contains two development, two validation and eight holdout cases. The case-level `eval-split.json` file stays outside the dossier. Only unmarked and `dev` cases feed calibration, role recommendations and self-improvement metrics. For a real study, use fresh independent cases, mark each private holdout with `{"split":"holdout"}`, give related variants the same optional `clusterId`, and archive only holdout cases in the baseline. Select one case per cluster for the paired test. Unmarked legacy cases remain the operator's responsibility. Pattern matches can miss paraphrases or reward a wrong conclusion. Get independent expert labels for consequential decisions.
+**Study design.** All 12 synthetic cases and scoring rules are public. Use them to test procedures. Their simulated split contains two development, two validation and eight holdout cases. The case-level `eval-split.json` file stays outside the dossier. Only cases explicitly marked `{"split":"dev","public":false}` can feed calibration, role recommendations and self-improvement metrics. Use fresh independent cases with `{"split":"holdout","clusterId":"family-01","public":false}` for a private study. Keep related variants in the same family and select one representative per family before registering. Pattern matches can miss paraphrases or reward a wrong conclusion. Get independent expert labels for consequential decisions.
 
-**Comparisons.** `bo3` runs three fresh drafts and a fourth selection and revision turn on one model. Compare measured tokens, cost and time separately. Shuffling reduces fixed-order effects without guaranteeing balanced order or equal spend. `compare` pairs dossiers by content hash and uses the earliest k attempts on each side. A dossier passes `pass^k` only if all k pass. Unfinished, ungraded or duplicate trials and mismatched deterministic keys invalidate the comparison.
+**Comparisons** include `bo3`, three drafts and a selection by one model, and `independent`, one draft per reviewer with a separate blind selector. Compare measured usage and matched spending limits. A turn count alone cannot establish equal cost.
 
 - **REJECT** flags a net accuracy decline, increased total critical misses or arbiter errors, or extra false alarms or more than 15% additional tokens or latency at flat accuracy and recall.
-- **SHIP** means eligible for human review. It requires at least eight matched dossiers, complete repeats, no lost dossier or increased false-positive count, and an accuracy, recall or efficiency gain. Same-contender comparisons also require matched schedules and lineups. This engineering threshold does not establish statistical significance or safety.
+- **SHIP** is a recommendation for human review. It requires a preregistered private paired study, complete independent labels, reconciled charges, the declared contrast, and passing safety and confidence bounds in every domain. Eight cases alone can never establish readiness.
 - **INCONCLUSIVE** preserves the candidate. Check the JSON verdict in automation. Both SHIP and INCONCLUSIVE exit successfully.
 
-**Worktree safety.** Run `evolve-check` from the trusted evaluator revision. It verifies the archived plan, inputs and key hashes, runs candidate tests and benchmarks, then grades using the evaluator checkout. The candidate needs an empty `cases/` directory. Use only reviewed candidate code or isolate it in a separate environment. Its processes run with your permissions and may share dependencies. This command provides no OS-level protection against malicious code.
+**Worktree safety** requires an isolated evaluation environment and a trusted candidate. `evolve-check` runs candidate code with the caller’s permissions. Review it first and set `COUNCIL_REVIEWED_CANDIDATE` to the exact real path only in that environment.
 
-On rejection, only an initially clean linked worktree still on the same branch and commit and clean after trial cleanup can be removed. Its branch survives. Use `--keep-on-reject` to preserve it. Skipping tests blocks SHIP. Provider outages preserve the worktree for inspection. Reports go to `cases/_metrics/evolve/` in the evaluator checkout. Nothing auto-merges.
+Rejected and inconclusive worktrees are preserved. No candidate is merged or promoted automatically. Separate historical suites and public fixture runs remain exploratory.
 
 `self-improve` stages research notes and aggregate metrics with local aliases for custom labels. It rebuilds routing metrics from eligible observations and leaves raw exports out of the snapshot.
 
 ## Benchmark and data safeguards
 
-- **Inputs.** Inspect `council plan <case>` and `coverage.json`. All experiments and high-stakes runs reject known coverage gaps before model dispatch. These include the 2,000-filled-row sheet limit, sparse PDF pages, images without transcription, omitted hidden files, cell errors and unverified cached formulas. Supply complete transcriptions, split large inputs and independently recalculate and verify spreadsheets before exporting values. Coverage describes extraction. It cannot prove that an AI read each clause or that a source is correct.
+- **Inputs** with incomplete coverage block dispatch. Check the source inventory, text extraction, dates, formulas and expected totals independently. A digest identifies staged bytes and cannot prove the source is complete.
 - **Accounting.** For a required posting table, put a line such as `Journal format: de-DE EUR 2` in `case.md`. The default uses en-US separators and two decimal places. Use explicit currency and Journal ID columns for multiple groups. Markdown tables need Debit and Credit columns. Use one nonzero posting side per row. Exact integer sums must match in each group. Ambiguous postings and inconsistent totals fail the check. A balanced journal can still use the wrong amounts or accounts.
 - **Preferences.** Measurement version 2 records explicit ranking, ties and abstentions separately from rubric points. Ties earn half credit. The panel leader requires an outright majority against every rival. A deterministic failure or majority correctness veto disqualifies an entry. Other material allegations hold the result for review. A quote match only establishes text presence. Human adjudication and independent answer keys are still needed.
 - **Separate judges.** To reserve an outside panel, set an optional `benchmarkJudges` array in a roster passed with `--seats-file`. Use unique IDs and fixed `name`, `instance`, `model` and `options` for each judge. Omit `tiers`. This replaces the default judging pool only for benchmarks and calibration. Calibration still requires at least two recognized judge families. For a three-family panel, a fourth provider used only for judging can supply an outside preference. Using it as the tribunal arbiter makes it a contributor.
 - **Family overlap.** The raw judge mean and sample SD are descriptive. Centered scores are a sensitivity check. Each cross-family mean excludes all known contributor families. Pairwise outside comparisons use a common pool for the pair. The outside leader uses one common pool across every entry. Absent independent coverage is reported as unavailable. A panel preference cannot demonstrate objective accuracy.
 - **Recovery.** The experiment manifest fixes the roster, criteria, code, input digests, draft identities and original start. Each cached filing is bound to its prompt, schema, papers and assignment. Resume checks completed filings before spending more quota. Changed or older unbound experiments need a new run. Preserve the original evidence.
-- **Telemetry.** `Steps` contains logical operations including failed retries and judges, plus observable `verify_executions`, `verify_failures` and `evidence_kind` (`deterministic_script`, `tool_trace` or `self_report`) recorded by each turn's read-only `verify-<token>.mjs` probe. Fabricated script-execution claims or 0-script quantitative audits (`accountants`, `proposal`, `consistency`, `Journal format:`) trigger `UNVERIFIED_ARITHMETIC` rigor alerts. `Dispatches` counts T3 starts and sends. `Execution` includes contender and judge work and elapsed time through judging. Compute overlap divides total step time by the union of busy intervals. Calendar time includes pauses. Token estimates use text length divided by four. Provider requests, executed model builds, billed tokens and charges are unknown. Requested models are recorded.
+- **Telemetry** separates attempted turns, estimated context and observed provider charges. `council usage <directory>` shows per-turn receipts and coverage. Direct T3 leaves actual billed usage unknown. A script receipt records execution and cannot prove a conclusion.
 - **History.** `council stats` writes `all-trials.json`, `all-trials.csv` and a Trials sheet covering recorded runs, benchmarks and calibrations. Inspect status, reason, provenance and inclusion before comparing results. Missing measurements stay blank. Legacy benchmark scores are excluded from version 2. Use JSON for lossless text. CSV exports protect formula-like text, and XLSX keeps strings typed.
-- **Privacy & harness walls.** Local reports and JSON can contain private drafts, model comments, paths and thread identifiers. Keep `cases/` private. Child T3 threads launch inside an isolated, OS-locked `0555` neutral sandbox (`~/.council/sandbox` or `COUNCIL_SANDBOX_DIR`, verified outside the repo) rather than the Council checkout, and staged `dossier/` and `papers/` trees are locked read-only (`0444`/`0555`) with pre/post-turn SHA-256 wall checks (`harness_wall`). Keep reference keys outside the agents' accessible filesystem, disable unrelated connectors and use separate restricted accounts or environments for confidential evaluations.
+- **Privacy** requires protecting local reports, thread access, logs, workspaces and evidence. A local digest cannot detect coordinated rewriting by a full-access actor. Use an independent gateway ledger, retain evidence of drift and never commit private cases.
 
-Run `npm test` for the synthetic regression suite. Read the [original audit](./audits/2026-12-25/READINESS.md) and [pilot design](./audits/2026-12-25/PROTOCOL.md) before drawing performance conclusions.
+Run `npm test` and `node audits/2026-12-26/verify.mjs` for offline checks. See the [scientific audit](./audits/2026-12-26/READINESS.md), [study protocol](./audits/2026-12-26/STUDY.md) and [remediation evidence](./audits/2026-12-27/RESULTS.md).
 
 ## Use It in T3 Code
 

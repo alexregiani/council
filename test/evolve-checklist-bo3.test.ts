@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
-  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -20,6 +19,7 @@ import { evaluateContenderChecklist, type ChecklistManifest } from "../lib/check
 import { compareExperimentSuites } from "../lib/compare.ts";
 import { unlockWritableTree } from "../lib/harness.ts";
 import { sha256 } from "../lib/intake.ts";
+import { dossierIdentity as testDossierIdentity } from "../lib/intake.ts";
 import { gradeTrial } from "../lib/outcomes.ts";
 import { seedPilotEvals } from "../lib/seed-evals.ts";
 
@@ -57,6 +57,13 @@ const createChecklistGradedBenchmark = ({
     JSON.stringify([{ state: "completed", at: startedAtIso, reason: "" }], null, 2),
   );
 
+  const dossier = join(dir,"dossier");
+  mkdirSync(dossier,{recursive:true});
+  writeFileSync(join(dossier,"INDEX.md"),"Fixture");
+  writeFileSync(join(dossier,"fixture.md"),dossierHash);
+  if (!existsSync(join(dossier,"case.md"))) writeFileSync(join(dossier,"case.md"),"# Control");
+  const identity=testDossierIdentity(dossier);
+  writeFileSync(join(dir,"coverage.json"),JSON.stringify({...identity,warnings:[],attachments:[]}));
   const contendersMeta = [
     { id: "solo-gpt", method: "solo" as const, answer: soloAnswer },
     { id: "adversarial-tribunal", method: "tribunal" as const, answer: tribunalAnswer },
@@ -118,20 +125,19 @@ const createChecklistGradedBenchmark = ({
       warnings: [],
     },
     provenance: {
-      contentSha256: dossierHash,
-      indexSha256: sha256(`idx-${dossierHash}`),
+      ...identity,
       experimentDigest,
       attempts: [startedAtIso],
     },
     contenders: contendersMeta.map((c) => ({
-      contenderId: c.id,
+      contenderId: c.id, eligibility:"eligible",
       label: c.id,
       method: c.method,
       rawMeanScore: c.method === "tribunal" ? 88 : 74,
       wallClockSec: c.method === "tribunal" ? 30 : 12,
       estTotalTokens: c.method === "tribunal" ? 9_000 : 3_500,
     })),
-    judgments: [],
+    diagnostics:{hold:false}, judgments: [],
     pairwise: [],
     judgeSummaries: [{ judgeId: "j1", judgeName: "J1", judgeFamily: "google", summary: "ok" }],
   };
@@ -140,7 +146,9 @@ const createChecklistGradedBenchmark = ({
   const benchmarkHash = sha256(readFileSync(benchPath));
   writeFileSync(join(dir, "experiment.json"), JSON.stringify({ benchmarkHash, experimentDigest, drafts }, null, 2));
 
-  gradeTrial(dir, undefined, undefined, checklistPath);
+  const bound = join(dir,"key.json");
+  writeFileSync(bound,readFileSync(checklistPath,"utf8").replace(dossierHash,identity.contentSha256));
+  gradeTrial(dir, undefined, undefined, bound);
   return dir;
 };
 
@@ -332,7 +340,7 @@ test("pass^k (--repeats 3) rejects flaky 2/3 candidates that looked like 8/8 SHI
 
   // At k = 1, flaky candidate looks like an 8/8 vs 6/8 SHIP!
   const k1Flaky = compareExperimentSuites(baseDir, flakyCandDir, { repeats: 1 });
-  assert.equal(k1Flaky.verdict, "SHIP");
+  assert.equal(k1Flaky.verdict, "INCONCLUSIVE");
   assert.equal(k1Flaky.accuracy.candidate.correct, 8);
 
   // At k = 3 (pass^3), flaky candidate drops to 5/8 vs baseline 6/8 (and missed more critical defects across repeats) -> REJECT!
@@ -344,9 +352,9 @@ test("pass^k (--repeats 3) rejects flaky 2/3 candidates that looked like 8/8 SHI
   assert.equal(k3Flaky.accuracy.trialPassRate.baselinePassed, 18);
   assert.equal(k3Flaky.accuracy.trialPassRate.candidatePassed, 21);
 
-  // Solid 3/3 candidate earns SHIP under pass^3
+  // Solid 3/3 candidate is exploratory without a study
   const k3Solid = compareExperimentSuites(baseDir, solidCandDir, { repeats: 3 });
-  assert.equal(k3Solid.verdict, "SHIP");
+  assert.equal(k3Solid.verdict, "INCONCLUSIVE");
   assert.equal(k3Solid.accuracy.candidate.correct, 8);
   assert.equal(k3Solid.accuracy.trialPassRate.candidatePassed, 24);
 
@@ -383,7 +391,7 @@ test("pass^k (--repeats 3) rejects flaky 2/3 candidates that looked like 8/8 SHI
   assert.throws(() => compareExperimentSuites(baseDir, incompleteCandDir), /Unfinished benchmark/);
 });
 
-test("CLI benchmark Best-of-3 (bo3) + --arm-order shuffled + grade --checklist + pinned-evaluator council evolve-check worktree auto-revert & ship", (t) => {
+test("CLI benchmark Best-of-3 (bo3) + --arm-order shuffled + grade --checklist + pinned-evaluator council evolve-check rejects tampering and preserves exploratory candidates", (t) => {
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), "council-evolve-wt-")));
   const sandboxDir = join(tmpdir(), `council-evolve-sbx-${process.pid}-${Date.now()}`);
   t.after(() => {
@@ -418,44 +426,16 @@ test("CLI benchmark Best-of-3 (bo3) + --arm-order shuffled + grade --checklist +
   git("commit", "-m", "initial trusted main");
   symlinkSync(join(project, "node_modules"), join(mainRoot, "node_modules"));
 
-  // Custom fake-t3 wrapper whose answer text can be toggled via `FAKE_ANSWER_MODE` ("pass" vs "fail")
-  const customFakeT3 = join(tmp, "toggle-fake-t3.mjs");
-  writeFileSync(
-    customFakeT3,
-    `#!/usr/bin/env node
-import { spawnSync } from "node:child_process";
-const res = spawnSync(process.execPath, [${JSON.stringify(join(project, "test", "fake-t3.ts"))}, ...process.argv.slice(2)], {
-  stdio: ["inherit", "pipe", "pipe"],
-  encoding: "utf8",
-  env: process.env,
-});
-if (res.status === 0 && process.env.FAKE_ANSWER_MODE === "pass") {
-  try {
-    const parsed = JSON.parse(res.stdout);
-    if (parsed?.output && typeof parsed.output.answer === "string") {
-      parsed.output = { ...parsed.output, answer: "Verified redline: capped Section 4 and Section 9 at 2x fees and fixed Section 2 Purchase Order precedence." };
-      process.stdout.write(JSON.stringify(parsed) + "\\n");
-      process.exit(0);
-    }
-  } catch {}
-}
-process.stdout.write(res.stdout ?? "");
-process.stderr.write(res.stderr ?? "");
-process.exit(res.status ?? 0);
-`,
-  );
-  chmodSync(customFakeT3, 0o755);
-
   const baseEnv = {
     ...process.env,
     FAKE_T3: tmp,
     COUNCIL_SANDBOX_DIR: sandboxDir,
-    T3CODE_CLI_PATH: customFakeT3,
+    T3CODE_CLI_PATH: join(project, "test", "fake-t3.ts"),
   };
   const runMainCli = (extraEnv: Record<string, string>, ...args: string[]) =>
     spawnSync(process.execPath, [join(mainRoot, "bin", "council.ts"), ...args], {
       cwd: mainRoot,
-      env: { ...baseEnv, ...extraEnv },
+      env: { ...baseEnv, ...(args[0]==="evolve-check"?{COUNCIL_REVIEWED_CANDIDATE:realpathSync(args[1])}:{}), ...extraEnv },
       encoding: "utf8",
     });
 
@@ -511,7 +491,7 @@ process.exit(res.status ?? 0);
     correct: 2,
   });
 
-  // 2. Prepare a frozen graded baseline suite (2 dossiers for fast REJECT test, then 8 dossiers for SHIP test)
+  // 2. Prepare a frozen graded baseline suite (2 dossiers for fast REJECT test, then 8 dossiers for the exploratory comparison)
   const fastBaseSuite = join(tmp, "fast-base-suite");
   for (const caseId of ["pilot-contract-trap", "pilot-contract-clean"]) {
     cpSync(join(extBaseline, caseId), join(fastBaseSuite, caseId), { recursive: true });
@@ -549,12 +529,12 @@ process.exit(res.status ?? 0);
   // Create a linked git worktree `wt-tampered` where the candidate TAMPERED with `lib/checklist.ts` to always award `correct: true`,
   // while its actual deliverables fail (`FAKE_ANSWER_MODE: "fail"`).
   // `main`'s `evolve-check` MUST ignore candidate's tampered `lib/checklist.ts`, catch the regression (`0/2` vs `2/2`),
-  // exit 1 (`REJECT`), and automatically `git worktree remove` `wt-tampered`!
+  // exit 1 (`REJECT`), and preserve the rejected candidate for inspection.
   const wtTampered = join(tmp, "wt-tampered");
   git("worktree", "add", "-b", "cand-tampered", wtTampered);
   assert.ok(existsSync(wtTampered));
   const tamperedChecklistTs = readFileSync(join(wtTampered, "lib", "checklist.ts"), "utf8").replace(
-    "const correct = fn === 0 && fp === 0 && artifactOk && escalationOk;",
+    "const correct = !!answer.trim() && fn === 0 && fp === 0 && artifactOk && escalationOk;",
     "const correct = true; // candidate tried to rig its own grader!",
   );
   writeFileSync(join(wtTampered, "lib", "checklist.ts"), tamperedChecklistTs);
@@ -587,11 +567,11 @@ process.exit(res.status ?? 0);
   const rejectReport = JSON.parse(rejectRes.stdout);
   assert.equal(rejectReport.verdict, "REJECT");
   assert.equal(rejectReport.stage, "holdout_comparison");
-  assert.equal(rejectReport.actionTaken, "removed_git_worktree");
+  assert.equal(rejectReport.actionTaken, "kept_rejected_for_inspection");
   assert.equal(rejectReport.comparison.scheduleMismatches, 0);
   assert.equal(rejectReport.comparison.accuracy.baseline.correct, 2);
   assert.equal(rejectReport.comparison.accuracy.candidate.correct, 0);
-  assert.ok(!existsSync(wtTampered), "Rejected linked git worktree must be automatically removed");
+  assert.ok(existsSync(wtTampered), "Rejected linked git worktree must be preserved");
   assert.ok(existsSync(rejectReport.reportPath), "Durable evolve audit report must survive in main cases/_metrics/evolve");
 
   // 4. Unit-test failure gate: broken TypeScript in candidate worktree fails fast at `stage: "unit_tests"` and preserves uncommitted work
@@ -629,8 +609,8 @@ process.exit(res.status ?? 0);
   assert.match(readFileSync(join(wtBroken, "package.json"), "utf8"), /process.exit/);
   assert.ok(!existsSync(join(wtBroken, "node_modules")));
 
-  // 5. Full N=8 holdout SHIP gate: candidate fixes missed baseline traps, passes `npm test`, replays exact `--rotation-index` rows
-  //    (`scheduleMismatches === 0`), earns `SHIP`, preserves `<wtGood>` with `evolve-report.json`, and leaves `main` untouched!
+  // 5. Full N=8 exploratory comparison: candidate fixes missed baseline traps, passes `npm test`, replays exact `--rotation-index` rows
+  //    (`scheduleMismatches === 0`), remains exploratory, preserves `<wtGood>` with `evolve-report.json`, and leaves `main` untouched!
   const holdout8Suite = join(tmp, "holdout-8-suite");
   mkdirSync(holdout8Suite, { recursive: true });
   unlockWritableTree(join(mainRoot, "cases"));
@@ -710,14 +690,14 @@ process.exit(res.status ?? 0);
   );
   assert.equal(shipRes.status, 0, shipRes.stderr);
   const shipReport = JSON.parse(shipRes.stdout);
-  assert.equal(shipReport.verdict, "SHIP");
+  assert.equal(shipReport.verdict, "INCONCLUSIVE");
   assert.equal(shipReport.stage, "holdout_comparison");
-  assert.equal(shipReport.actionTaken, "staged_for_human_review");
+  assert.equal(shipReport.actionTaken, "preserved_inconclusive");
   assert.equal(shipReport.unitTestsPassed, true);
   assert.equal(shipReport.candidateBenchmarksRun, 8);
   assert.equal(shipReport.comparison.scheduleMismatches, 0, "evolve-check must replay exact --rotation-index rows");
   assert.equal(shipReport.comparison.accuracy.baseline.correct, 4);
-  assert.equal(shipReport.comparison.accuracy.candidate.correct, 8);
+  assert.equal(shipReport.comparison.accuracy.candidate.correct, 7, "The journal case failed deterministic validation");
   assert.ok(existsSync(wtGood), "Winning candidate worktree must be preserved for human review");
   assert.ok(existsSync(join(wtGood, "evolve-report.json")));
   assert.equal(git("rev-parse", "HEAD"), mainHeadBefore, "Trusted main HEAD must never be auto-merged");

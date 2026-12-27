@@ -7,7 +7,9 @@ const short = (name: string): string => name.split(" ")[0];
 const listed = (names: string[]): string =>
   names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 
-const verdict = ({ standings, close, names, stoppedEarly }: Result): string => {
+const verdict = ({ standings, close, names, stoppedEarly, winner, tied }: Result): string => {
+  if (tied) return "Tied drafts. A human decision is required.";
+  if (winner === null) return "No automatic winner. A human decision is required.";
   const [first, second] = standings;
   const earlyNote = stoppedEarly ? " Stopped early after Round 2 under --quick (unanimous high-confidence consensus)." : "";
   if (standings.every(s => s.wrongFor.length)) return "All drafts require review.";
@@ -624,7 +626,7 @@ ${
 <h2>Final Synthesized Deliverable</h2>
 ${
   verification && verification.status !== "skipped"
-    ? `<p class="dim"><span class="pill ${(verification.status === "verified" || (verification.status === "repaired" && verification.finalReview?.approvals === verification.reviewers)) && !result.humanEscalations.length && !result.artifacts?.checks.some(c => !c.passed) ? "pill-ok" : "pill-warn"}">POST-SYNTHESIS ${escape(verification.status.toUpperCase())}</span> Audited by ${verification.reviewers} panelist(s) (${verification.approvals} initial approval(s)) ${verification.finalReview ? `Final approvals: ${verification.finalReview.approvals}/${verification.finalReview.reviewers}.` : ""} ${escape((verification.reasons ?? []).join(" "))}${swarm ? ` · Swarm pre-scan: ${swarm.shardCount} shards, ${swarm.candidateCount} candidate(s)` : ""}.</p>`
+    ? `<p class="dim"><span class="pill ${(verification.status === "panel_approved" || (verification.status === "panel_repaired" && verification.finalReview?.approvals === verification.reviewers)) && !result.humanEscalations.length && !result.artifacts?.checks.some(c => !c.passed) ? "pill-ok" : "pill-warn"}">${escape(verification.status.toUpperCase().replaceAll("_"," "))}</span> Independent assertions passed ${verification.evidence?.assertionsPassed??0} of ${verification.evidence?.assertionsChecked??0}. No human authorization recorded. Reviewed by ${verification.reviewers} panelist(s) (${verification.approvals} initial approval(s)) ${verification.finalReview ? `Final approvals: ${verification.finalReview.approvals}/${verification.finalReview.reviewers}.` : ""} ${escape((verification.reasons ?? []).join(" "))}${swarm ? ` · Swarm pre-scan: ${swarm.shardCount} shards, ${swarm.candidateCount} candidate(s)` : ""}.</p>`
     : swarm
       ? `<p class="dim"><span class="pill pill-ok">SWARM PRE-SCAN</span> ${swarm.shardCount} semantic shards · ${swarm.candidateCount} candidate(s).</p>`
       : ""

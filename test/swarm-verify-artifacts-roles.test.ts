@@ -14,7 +14,7 @@ import { verifySynthesisFlaw } from "../lib/rigor.ts";
 import { planDossierShards } from "../lib/swarm.ts";
 import { holdTribunal, MAX_DISCOVERY_ISSUES } from "../lib/tribunal.ts";
 import type { Run, Seat } from "../lib/types.ts";
-import { fill } from "./stand-in.ts";
+import { fill, separateArbiter } from "./stand-in.ts";
 
 const project = dirname(import.meta.dirname);
 
@@ -133,7 +133,8 @@ test("Sharded Swarm Pre-Scan (--shard) runs in ephemeral threads, raises issue c
           }));
         }
         if (step.startsWith("2-crossexam") && key === "stance") {
-          return path.includes("ISS-01") ? "challenge" : "verify";
+          // Issue IDs are shuffled. Both peers dispute the quoted finding regardless of its ID.
+          return s.id === "gpt" ? "verify" : "challenge";
         }
         if (key === "counterEvidence") return "Checked files/master.md Section 7.";
         if (key === "ruling" && path.startsWith("adjudications.")) return "adopted";
@@ -170,7 +171,8 @@ test("Sharded Swarm Pre-Scan (--shard) runs in ephemeral threads, raises issue c
   assert.equal(result.issues.length, 10);
 
   // 3. Proof-Over-Plurality flagged on 1-vs-2 exact-quoted minority claim & mandated in Arbiter brief
-  assert.ok(result.issues.some((i) => i.minorityProof));
+  assert.ok(result.issues.find((i) => i.title === "Finding gpt-1")?.minorityProof);
+  assert.equal(result.issues.find((i) => i.title === "Finding gpt-2")?.minorityProof, false);
   assert.match(papers["4-blackboard"], /FLAG: MINORITY_PROOF_CHECK_REQUIRED/);
   assert.match(calls.find((c) => c.step === "4-arbiter")!.brief, /Proof-Over-Plurality/);
 
@@ -178,12 +180,12 @@ test("Sharded Swarm Pre-Scan (--shard) runs in ephemeral threads, raises issue c
   const repairCall = calls.find((c) => c.step === "6-repair")!;
   assert.ok(repairCall);
   assert.equal(repairCall.thread, undefined);
-  assert.equal(result.verification?.status, "repaired");
+  assert.equal(result.verification?.status, "panel_repaired");
   assert.equal(result.verification?.finalReview?.approvals, 3);
   assert.equal(calls.filter(c => c.step.startsWith("7-recheck-") && !c.thread).length, 3);
   assert.equal(result.verification?.resolutions?.length, 2);
   assert.match(result.answer, /Repaired Deliverable/);
-  assert.match(tribunalPage(result), /POST-SYNTHESIS REPAIRED/);
+  assert.match(tribunalPage(result), /PANEL REPAIRED/);
   assert.match(tribunalText(result), /Post-Synthesis Verification/);
 
   rmSync(dir, { recursive: true, force: true });
@@ -300,7 +302,8 @@ test("CLI supports --assign, --arbiter, --shard, and exports deliverables/ end-t
   writeFileSync(join(root, "cases", "full", "sources", "part2.md"), "# Part 2\nClause B.\n");
 
   const env = { ...process.env, FAKE_T3: root, T3CODE_CLI_PATH: join(project, "test", "fake-t3.ts") };
-  const res = spawnSync(
+  separateArbiter(root);
+  const runWithArbiter = (arbiter: string) => spawnSync(
     process.execPath,
     [
       join(root, "bin", "council.ts"),
@@ -318,23 +321,29 @@ test("CLI supports --assign, --arbiter, --shard, and exports deliverables/ end-t
       "gemini=cfo",
       "--rotation", "fixed",
       "--arbiter",
-      "claude",
+      arbiter,
       "--shard",
     ],
     { env, encoding: "utf8" },
   );
 
+  const overlap = runWithArbiter("claude");
+  assert.notEqual(overlap.status, 0);
+  assert.match(overlap.stderr, /separate arbiter family/);
+  const preflight = readFileSync(join(root, "calls.ndjson"), "utf8").trim().split("\n");
+  assert.ok(preflight.every((line) => JSON.parse(line).verb === "list"));
+  const res = runWithArbiter("grok");
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /sharded swarm pre-scan on/);
-  const runDir = join(root, "cases", "full", "runs", readdirSync(join(root, "cases", "full", "runs"))[0]);
+  const runDir = join(root, "cases", "full", "runs", readdirSync(join(root, "cases", "full", "runs")).find((name) => existsSync(join(root, "cases", "full", "runs", name, "result.json")))!);
   const saved = JSON.parse(readFileSync(join(runDir, "result.json"), "utf8"));
   assert.equal(saved.roles.gpt.key, "forensic");
   assert.equal(saved.roles.claude.key, "gaap");
   assert.equal(saved.roles.gemini.key, "cfo");
-  assert.equal(saved.arbiter.id, "arbiter-claude");
+  assert.equal(saved.arbiter.id, "grok");
   assert.equal(saved.swarm.shardCount, 2);
   assert.equal(saved.verification.status, "pending_review");
-  assert.match(saved.verification.reasons.join(" "), /arbiter family/);
+  assert.match(saved.verification.reasons.join(" "), /independent claim checks/);
   assert.ok(existsSync(join(runDir, "deliverables", "artifacts.json")));
   rmSync(root, { recursive: true, force: true });
 });

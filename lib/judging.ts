@@ -123,13 +123,14 @@ export function judgeDiagnostics(b: BenchmarkResult, reverse?: BenchmarkResult):
           (d.pairwiseWinRatePct ?? -1) - (a.pairwiseWinRatePct ?? -1),
       );
     }
-    if (hold || primaryOutsideLeader !== reverse.outsideLeader) b.outsideLeader = null;
+    if (primaryOutsideLeader !== reverse.outsideLeader) hold = true;
+    if (hold) b.outsideLeader = null;
     if (hold || primaryLeader !== reverse.preferenceLeader) {
       hold = true;
       b.preferenceLeader = null;
       for (const c of b.contenders) {
         c.rankOverall = null;
-        if (c.eligibility === "eligible") c.missing.rankOverall = "reversed review changed the outcome";
+        if (c.eligibility === "eligible" && c.missing) c.missing.rankOverall = "reversed review changed the outcome";
       }
     }
   }

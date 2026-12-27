@@ -1,7 +1,7 @@
 // Builds what all AIs share: the task, and the user's files. It is built once, fingerprinted
 // and locked, so nobody works from anything else.
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { journalPolicy } from "./journal.ts";
 import { extract } from "./extract.ts";
@@ -92,9 +92,9 @@ const skippedHiddenIn = (folder: string): string[] => {
   const skipped: string[] = [];
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === ".DS_Store" || entry.name === "node_modules") continue;
+      if (entry.name === ".DS_Store" && entry.isFile()) continue;
       const rel = relative(folder, join(dir, entry.name));
-      if (entry.name.startsWith(".")) {
+      if (entry.name.startsWith(".") || entry.name === "node_modules" || (!entry.isFile() && !entry.isDirectory())) {
         skipped.push(rel);
       } else if (entry.isDirectory()) {
         walk(join(dir, entry.name));
@@ -154,10 +154,12 @@ export function assertCoverage(folder: string) {
 }
 
 export const buildDossier = async (caseDir: string, folder: string) => {
+  const sources = join(caseDir, "sources");
+  if (lstatSync(join(caseDir,"case.md")).isSymbolicLink() || lstatSync(sources,{throwIfNoEntry:false})?.isSymbolicLink())
+    throw new Error("Input coverage incomplete. Linked briefs and source folders require explicit, regular copies.");
   const brief = readFileSync(join(caseDir, "case.md"), "utf8");
   const { title, criteria } = readCase(brief);
   journalPolicy(brief);
-  const sources = join(caseDir, "sources");
   const skippedHidden = skippedHiddenIn(sources);
   // Read first: a file that can't be read should not leave half a dossier behind.
   const reads = await Promise.all(dossierFilesIn(sources).map(async (path) => ({ path, ...(await extract(join(sources, path))) })));
@@ -174,8 +176,21 @@ export const buildDossier = async (caseDir: string, folder: string) => {
     copyFileSync(join(sources, path), join(folder, to));
     lock(join(folder, to));
   };
+  const destinations = new Set<string>();
+  for (const entry of reads) {
+    if (entry.text === null) continue;
+    const name = (entry.path + (entry.plain ? "" : ".md")).normalize("NFC").toLowerCase();
+    if (destinations.has(name)) throw new Error("Overlapping extraction paths. Rename the source: " + name);
+    destinations.add(name);
+  }
   write("case.md", brief);
   const list = ["- case.md: the task"];
+  const risk = join(caseDir,"risk.json");
+  if (lstatSync(risk,{throwIfNoEntry:false})) {
+    if(!lstatSync(risk).isFile()) throw new Error("risk.json must be an ordinary file");
+    write("risk.json",readFileSync(risk,"utf8"));
+    list.push("- risk.json: declared exposure (advisory only, no external actions authorized)");
+  }
   for (const { path, text, plain, warnings } of reads) {
     if (text === null) warnings.push(`${path}: image has no verified transcription.`);
     if (text !== null && !text.trim()) warnings.push(`${path}: no readable text.`);
@@ -193,7 +208,7 @@ export const buildDossier = async (caseDir: string, folder: string) => {
   }
 
   const warnings = [
-    ...skippedHidden.map(rel => `Skipped hidden path in sources/: ${rel} (rename without a leading dot to include it in the dossier).`),
+    ...skippedHidden.map(rel => `Skipped hidden path or unsupported entry in sources/: ${rel}. Supply an ordinary visible file.`),
     ...reads.flatMap(r => r.warnings),
   ];
   const contextId = fingerprint(folder);
