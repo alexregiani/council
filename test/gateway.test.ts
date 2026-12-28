@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:https";
+import { classifyAdmission } from "../lib/gateway-admission.ts";
+import { chatGptFiles, creditIdentity, planIdentity } from "../lib/gateway-funding.ts";
+import type { Terms } from "../lib/gateway-ledger.ts";
 import { once } from "node:events";
 import {
   mkdtempSync,
@@ -27,14 +30,18 @@ import { brokerCall, brokerTurn, clientSettings, health, snapshot } from "../lib
 import { hashJson, digest, verifyResult, type Request } from "../lib/gateway-protocol.ts";
 import {
   charge,
+  completedStream,
+  validateProfile,
   decode,
   transmission,
   type Profile,
   type Transport,
   type Transmission,
 } from "../lib/gateway-providers.ts";
+import { createSessionRunner } from "../lib/runner.ts";
 import { freezeArchive, verifyArchive } from "../lib/archive.ts";
 import { usage } from "../lib/control.ts";
+import { assessNext, reservations } from "../lib/live-status.ts";
 import { object, TEXT } from "../lib/schema.ts";
 import type { Seat } from "../lib/types.ts";
 
@@ -120,15 +127,38 @@ function reply(tx: Transmission, text: string, rid = randomUUID()) {
     },
   };
 }
-async function harness(t: TestContext, transport: Transport, maxTurns = 40) {
+async function harness(
+  t: TestContext,
+  transport: Transport,
+  maxTurns = 40,
+  setup?: (terms: Terms, dir: string) => Terms,
+) {
   const dir = workspace(t);
   const { root: folder, policy } = provision(join(dir, "deployment"));
   assert.throws(() => activate(folder), /limits/);
-  save(policy, { ...json(policy), maxTurns, maxTokens: 1000000, maxCostMicroUsd: 1000000, maxWallSec: 3600, profiles });
+  const base: Terms = {
+    ...json(policy),
+    maxTurns,
+    maxTokens: 1000000,
+    maxCostMicroUsd: 1000000,
+    maxWallSec: 3600,
+    profiles,
+  };
+  const terms = setup?.(base, join(folder, "broker")) ?? base;
+  const selected = terms.profiles[0];
+  save(policy, terms);
   const { server, client } = activate(folder);
   assert.throws(() => activate(folder), /replace/);
   const original = process.env;
-  process.env = { ...original, OPENAI_API_KEY: sim, ANTHROPIC_API_KEY: sim, GEMINI_API_KEY: sim, XAI_API_KEY: sim };
+  process.env = {
+    ...original,
+    OPENAI_API_KEY: sim,
+    ANTHROPIC_API_KEY: sim,
+    GEMINI_API_KEY: sim,
+    XAI_API_KEY: sim,
+    COUNCIL_ANTHROPIC_CREDIT_API_KEY: sim + "-included",
+    COUNCIL_GOOGLE_CREDIT_API_KEY: sim + "-cloud",
+  };
   const service = createBroker(server, transport);
   process.env = original;
   service.listen(0, "127.0.0.1");
@@ -147,7 +177,7 @@ async function harness(t: TestContext, transport: Transport, maxTurns = 40) {
     schema: object({ answer: TEXT }),
     message: "Review only the attached text.",
     web: false,
-    options: profiles[0].options,
+    options: selected.options,
     files: [
       { name: "dossier/INDEX.md", text: "Context ID: test" },
       { name: "dossier/case.md", text: "public example" },
@@ -159,14 +189,14 @@ async function harness(t: TestContext, transport: Transport, maxTurns = 40) {
       contender: "a",
       step: "step1",
       seatId: "gpt",
-      instance: profiles[0].instance,
-      model: profiles[0].model,
+      instance: selected.instance,
+      model: selected.model,
       costCap: 36000,
       tokenCap: 16000,
       started: created,
       binding: hashJson("bound"),
       promptSha256: digest("Review only the attached text."),
-      optionsSha256: hashJson(profiles[0].options),
+      optionsSha256: hashJson(selected.options),
     },
     caps: { created, deadline: created + 300000, maxTokens: 80000, maxTurns: 4, maxCostMicroUsd: 200000 },
   });
@@ -388,7 +418,7 @@ test("real Council CLI through the HTTPS broker exercises four families, indepen
   env.COUNCIL_MAX_TURNS = "41";
   await assert.rejects(cli("gateway-check"), /conflicts/);
   delete env.COUNCIL_MAX_TURNS;
-  await cli(
+  const benchmark = await cli(
     "benchmark",
     "sample",
     "--methods",
@@ -405,7 +435,14 @@ test("real Council CLI through the HTTPS broker exercises four families, indepen
     "--seats-file",
     "seats.grok.json",
     "--no-auto-resume",
+    "--live",
   );
+  assert.match(benchmark.stderr, /RUN USAGE/);
+  assert.match(benchmark.stderr, /6\/6 turns receipted/);
+  assert.match(benchmark.stderr, /300 in.*60 out/);
+  assert.match(benchmark.stderr, /Arms 2\/2 · Judge filings 2\/2 · Outside judges 1\/1/);
+  assert.match(benchmark.stderr, /Gateway seal verified/);
+  assert.match(benchmark.stdout, /Benchmark .* complete/);
   const bench = join(work, "benchmarks", readdirSync(join(work, "benchmarks"))[0]);
   assert.equal(calls.length, 6);
   assert.equal(new Set(calls.map((c) => c.url.hostname)).size, 4);
@@ -606,4 +643,370 @@ test("a crash with a pending reservation blocks a restarted writer and a missing
   resumed.close();
   rmSync(join(server, "ledger.sqlite"));
   assert.throws(() => openLedger(server, "serve"), /ENOENT/);
+});
+
+test("included API credits use a dedicated pinned key and cannot borrow from the general budget", async (t) => {
+  const source = "anthropic-plan-credits";
+  const funded: Profile = { ...profiles[1], funding: source };
+  let calls = 0;
+  const { request, cfg, client, server } = await harness(
+    t,
+    async (tx) => {
+      calls++;
+      assert.equal(tx.headers["x-api-key"], sim + "-included");
+      return reply(tx, '{"answer":"ok"}');
+    },
+    40,
+    (terms) => ({
+      ...terms,
+      funding: {
+        [source]: {
+          credentialSha256: creditIdentity(terms.ledgerId, source, sim + "-included"),
+          expiresAt: funded.expiresAt,
+          maxCostMicroUsd: 36000,
+        },
+      },
+      profiles: [funded],
+    }),
+  );
+  const next = { step: "review", seat: seats[1] };
+  const available = reservations(undefined, [], true);
+  const assess = async () => {
+    const status = await health(client);
+    const now = Date.now();
+    return assessNext(next, now, undefined, available, { status, terms: cfg.terms, at: now });
+  };
+  assert.match(await assess(), /Run limits pending · gateway budget fits/);
+  const result = await brokerTurn(cfg, request());
+  assert.equal(result.receipt.funding, source);
+  assert.equal(result.receipt.costMicroUsd, 115);
+  assert.equal((await health(client)).funding![source].remaining, 35885);
+  assert.match(await assess(), /Blocked · funding allowance cannot cover reservation/);
+  await assert.rejects(brokerTurn(cfg, request()), /allowance exhausted/);
+  assert.equal(calls, 1);
+  const reopened = openLedger(server, "audit");
+  try {
+    assert.equal(reopened.status().funding![source].used, 115);
+  } finally {
+    reopened.close();
+  }
+});
+
+test("Google Cloud credits bind a different dedicated key and cannot coexist with paid seats without explicit approval", async (t) => {
+  const source = "google-cloud-credits";
+  const funded: Profile = { ...profiles[2], funding: source };
+  const { cfg, request } = await harness(
+    t,
+    async (tx) => {
+      assert.equal(tx.headers["x-goog-api-key"], sim + "-cloud");
+      return reply(tx, '{"answer":"ok"}');
+    },
+    40,
+    (terms, server) => {
+      const funding = {
+        [source]: {
+          credentialSha256: creditIdentity(terms.ledgerId, source, sim + "-cloud"),
+          expiresAt: funded.expiresAt,
+          maxCostMicroUsd: 100000,
+        },
+      };
+      save(join(server, "policy.json"), { ...terms, profiles: [funded, profiles[0]], funding });
+      assert.throws(() => activate(join(server, "..")), /forbids/);
+      return { ...terms, funding, profiles: [funded] };
+    },
+  );
+  const result = await brokerTurn(cfg, request());
+  assert.equal(result.receipt.funding, source);
+});
+
+test("ChatGPT plan requests omit API-only fields, require the full model bound, and verify terminal usage", async (t) => {
+  const source = "chatgpt-plan";
+  const funded: Profile = { ...profiles[0], funding: source, maxOutputTokens: 128000, outputLimit: 128000 };
+  const session = {
+    clientId: "oaiapp_test",
+    subject: "verified-user",
+    accessSubject: "verified-inference-subject",
+    expiresAt: Date.now() + 3600000,
+    accessToken: "synthetic.scoped.bearer",
+    refreshToken: "private-synthetic-refresh",
+  };
+  const { cfg, request, server } = await harness(
+    t,
+    async (tx) => {
+      assert.equal(tx.headers.authorization, "Bearer " + session.accessToken);
+      assert.equal(tx.headers.accept, "text/event-stream");
+      assert.equal(tx.body.stream, true);
+      assert.equal(tx.body.store, false);
+      assert.equal(tx.body.max_output_tokens, undefined);
+      assert.equal(tx.body.tools, undefined);
+      assert.ok(tx.body.instructions);
+      const raw = reply(tx, '{"answer":"plan reply"}');
+      const frame = "data: " + JSON.stringify({ type: "response.completed", response: raw }) + "\n\n";
+      assert.throws(() => completedStream(frame.trimEnd()), /Missing final/);
+      assert.throws(() => completedStream(frame + frame), /terminal/);
+      return completedStream(frame);
+    },
+    40,
+    (terms, dir) => {
+      assert.throws(() => validateProfile({ ...funded, outputLimit: 4000 }), /limits/);
+      writeFileSync(join(dir, chatGptFiles.session), JSON.stringify(session), { flag: "wx", mode: 0o600 });
+      return {
+        ...terms,
+        profiles: [funded],
+        funding: {
+          [source]: {
+            credentialSha256: planIdentity(session),
+            expiresAt: funded.expiresAt,
+            maxCostMicroUsd: 700000,
+          },
+        },
+      };
+    },
+  );
+  const q = request();
+  q.reservation.costCap = q.caps.maxCostMicroUsd = 500000;
+  q.reservation.tokenCap = q.caps.maxTokens = 150000;
+  const result = await brokerTurn(cfg, q);
+  assert.equal(result.receipt.billingBasis, "subscription");
+  assert.equal(result.receipt.funding, source);
+  const expired = { ...session, expiresAt: Date.now() - 1 };
+  save(join(server, chatGptFiles.session), expired);
+  assert.equal((await health(join(server, "..", "controller", "client.json"))).chatGptReady, false);
+  await assert.rejects(brokerTurn(cfg, { ...q, reservation: { ...q.reservation, id: randomUUID() } }), /expired/);
+});
+
+test("429 handling distinguishes throttles with Retry-After from spend caps and unknown responses", async (t) => {
+  const at = Date.now() + 30000;
+  const raw = JSON.stringify({ type: "error", error: { type: "rate_limit_error" }, request_id: "req_fixture" });
+  const headers = { "retry-after": "3", "retry-after-ms": "1500" };
+  const denied = classifyAdmission("api.anthropic.com", false, 429, headers, raw, at)!;
+  assert.equal(denied.reason.retryAt, at + 3000);
+  assert.equal(classifyAdmission("api.anthropic.com", false, 429, {}, raw, at), undefined);
+  assert.equal(
+    classifyAdmission("api.anthropic.com", false, 429, { ...headers, "x-should-retry": "false" }, raw, at),
+    undefined,
+  );
+  assert.equal(classifyAdmission("generativelanguage.googleapis.com", false, 429, headers, raw, at), undefined);
+  assert.equal(
+    classifyAdmission("api.anthropic.com", false, 429, headers, '{"error":{"type":"rate_limit_error"}}', at),
+    undefined,
+  );
+  const body = JSON.stringify({ error: { code: "subscription_sharing_usage_limit_exceeded" } });
+  const planDenial = classifyAdmission("api.openai.com", true, 429, { "x-request-id": "req_plan" }, body, at);
+  assert.deepEqual(planDenial?.reason, { kind: "plan-limit" });
+  assert.equal(classifyAdmission("api.openai.com", true, 200, { "x-request-id": "req_plan" }, body, at), undefined);
+  let calls = 0;
+  const { request, cfg, client } = await harness(
+    t,
+    async (tx) => {
+      calls++;
+      if (calls === 2) throw denied;
+      return reply(tx, '{"answer":"ok"}');
+    },
+    40,
+    (terms) => ({ ...terms, profiles: [profiles[1]] }),
+  );
+  const q = request();
+  const first = await brokerTurn(cfg, q);
+  const followed = {
+    ...q,
+    reservation: { ...q.reservation, id: randomUUID(), step: "next" },
+    thread: first.turn.threadId,
+  };
+  const refusal = await brokerTurn(cfg, followed);
+  assert.equal(refusal.receipt.admissionDenied?.kind, "throttle");
+  assert.equal(refusal.receipt.costBasis, "no_generation");
+  assert.equal(refusal.receipt.actualModel, "not-executed");
+  assert.deepEqual(refusal.receipt.requestIds, ["req_fixture"]);
+  const local = await brokerTurn(cfg, { ...followed, reservation: { ...followed.reservation, id: randomUUID() } });
+  assert.deepEqual(local.receipt.requestIds, []);
+  assert.equal(calls, 2);
+  const status = await health(client);
+  assert.equal(status.blocked, false);
+  assert.equal(status.totals.cost, 115);
+  assert.ok(status.providerPauses?.anthropic);
+});
+
+test("a manual plan hold persists until an operator writes a signed release", async (t) => {
+  const raw = JSON.stringify({
+    error: { type: "rate_limit_error", details: { error_code: "enforced_spend_limit_reached" } },
+    request_id: "req_cap",
+  });
+  const spend = classifyAdmission("api.anthropic.com", false, 429, {}, raw)!;
+  let calls = 0;
+  const { request, cfg, service, server } = await harness(
+    t,
+    async () => {
+      calls++;
+      throw spend;
+    },
+    40,
+    (terms) => ({ ...terms, profiles: [profiles[1]] }),
+  );
+  const first = await brokerTurn(cfg, request());
+  assert.equal(first.receipt.admissionDenied?.kind, "spend-limit");
+  assert.deepEqual((await brokerTurn(cfg, request())).receipt.requestIds, []);
+  assert.equal(calls, 1);
+  await new Promise<void>((resolve) => service.close(() => resolve()));
+  const operator = openLedger(server, "serve");
+  try {
+    assert.equal(operator.status().providerPauses?.anthropic.kind, "spend-limit");
+    assert.equal(operator.releasePause("anthropic").event.kind, "release-pause");
+  } finally {
+    operator.close();
+  }
+  const check = openLedger(server, "audit");
+  try {
+    assert.equal(check.status().providerPauses, undefined);
+    assert.equal(check.status().totals.cost, 0);
+    assert.equal(check.status().totals.turns, 2);
+  } finally {
+    check.close();
+  }
+});
+
+test("ChatGPT sign-in and refresh use the pinned OAuth endpoint and preserve the approved identity", async (t) => {
+  const { loginChatGpt, refreshChatGpt } = await import("../lib/gateway-chatgpt-auth.ts");
+  const { exportJWK, generateKeyPair, SignJWT } = await import("jose");
+  const { root: folder } = provision(join(workspace(t), "chatgpt-login"));
+  const dir = join(folder, "broker");
+  const { publicKey, privateKey } = await generateKeyPair("RS256");
+  const jwk = { ...(await exportJWK(publicKey)), kid: "fixture", alg: "RS256" };
+  const issuer = "https://auth.openai.com";
+  const clientId = "oaiapp_fixture";
+  const scopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+  const realFetch = globalThis.fetch;
+  let login!: URL;
+  let calls = 0;
+  let changeIdentity = false;
+  globalThis.fetch = async (input, options) => {
+    const url = new URL(input.toString());
+    assert.equal(url.origin, issuer);
+    if (url.pathname === "/.well-known/jwks.json") return Response.json({ keys: [jwk] });
+    assert.equal(url.pathname, "/api/accounts/oauth/token");
+    assert.equal(options?.redirect, "error");
+    const body = new URLSearchParams(options?.body?.toString());
+    assert.equal(body.get("client_id"), clientId);
+    assert.equal(body.get("resource"), "https://api.openai.com/v1");
+    const refresh = body.get("grant_type") === "refresh_token";
+    if (refresh) assert.equal(body.get("refresh_token"), "fixture-refresh-" + calls);
+    else {
+      assert.equal(body.get("code"), "fixture-code");
+      assert.equal(body.get("redirect_uri"), login.searchParams.get("redirect_uri"));
+      assert.equal(
+        (await import("node:crypto")).createHash("sha256").update(body.get("code_verifier")!).digest("base64url"),
+        login.searchParams.get("code_challenge"),
+      );
+    }
+    calls++;
+    const signed = (audience: string, claims: Record<string, unknown>) =>
+      new SignJWT(claims)
+        .setProtectedHeader({ alg: "RS256", kid: "fixture" })
+        .setIssuer(issuer)
+        .setAudience(audience)
+        .setIssuedAt()
+        .setExpirationTime("1h")
+        .sign(privateKey);
+    return Response.json({
+      token_type: "Bearer",
+      refresh_token: "fixture-refresh-" + calls,
+      scope: scopes,
+      ...(refresh
+        ? {}
+        : { id_token: await signed(clientId, { sub: "stable-user", nonce: login.searchParams.get("nonce") }) }),
+      access_token: await signed("https://api.openai.com/v1", {
+        sub: changeIdentity ? "different-account" : "stable-access-user",
+        client_id: clientId,
+        scope: scopes,
+      }),
+    });
+  };
+  t.after(() => {
+    globalThis.fetch = realFetch;
+  });
+  let callback!: Promise<Response>;
+  const session = await loginChatGpt(dir, (url) => {
+    login = new URL(url);
+    assert.equal(login.origin, issuer);
+    assert.equal(login.searchParams.get("client_id"), "dynamic_agent_client");
+    const target = new URL(login.searchParams.get("redirect_uri")!);
+    assert.equal(target.hostname, "127.0.0.1");
+    target.search = new URLSearchParams({
+      state: login.searchParams.get("state")!,
+      code: "fixture-code",
+      client_id: clientId,
+    }).toString();
+    callback = realFetch(target);
+  });
+  assert.equal((await callback).status, 200);
+  const refreshed = await refreshChatGpt(dir);
+  assert.equal(refreshed.credentialSha256, session.credentialSha256);
+  const path = join(dir, chatGptFiles.session);
+  assert.equal(json(path).refreshToken, "fixture-refresh-2");
+  changeIdentity = true;
+  await assert.rejects(refreshChatGpt(dir), /grant/);
+  assert.equal(json(path).refreshToken, "fixture-refresh-2");
+});
+
+test("failover cannot transfer a funded seat to an ordinary API profile in a mixed roster", async (t) => {
+  const source = "anthropic-plan-credits";
+  const funded: Profile = { ...profiles[1], funding: source };
+  const paidBackup: Seat = { ...seats[1], id: "metered-backup", instance: "paid-anthropic" };
+  const { client, dir } = await harness(
+    t,
+    async () => assert.fail("provider called"),
+    40,
+    (terms) => ({
+      ...terms,
+      allowPaidApi: true,
+      profiles: [profiles[0], funded, { ...profiles[1], instance: paidBackup.instance }],
+      funding: {
+        [source]: {
+          credentialSha256: creditIdentity(terms.ledgerId, source, sim + "-included"),
+          expiresAt: funded.expiresAt,
+          maxCostMicroUsd: 500000,
+        },
+      },
+    }),
+  );
+  const previous = process.env.COUNCIL_GATEWAY;
+  process.env.COUNCIL_GATEWAY = client;
+  try {
+    const runner = createSessionRunner(
+      {
+        id: "test/1",
+        title: "test",
+        root: dir,
+        dir,
+        contextId: "context",
+        seats: [seats[0], seats[1]],
+        fallbacks: [paidBackup],
+        failover: true,
+        requireAll: true,
+        criteria: [],
+        web: false,
+      },
+      {
+        ask: async <A>(_step: string, seat: Seat) => {
+          if (seat.id === seats[1].id) throw new Error("Included allowance unavailable.");
+          assert.notEqual(seat.id, paidBackup.id);
+          return { thread: "fixture", value: {} as A };
+        },
+        drop: () => {},
+        paper: (name) => name,
+      },
+    );
+    await assert.rejects(
+      runner.runRound({
+        name: "1-review",
+        question: () => ({ brief: "draft", schema: {} }),
+        flaw: () => null,
+        allowFailover: true,
+      }),
+      /Included allowance unavailable/,
+    );
+  } finally {
+    if (previous === undefined) delete process.env.COUNCIL_GATEWAY;
+    else process.env.COUNCIL_GATEWAY = previous;
+  }
 });

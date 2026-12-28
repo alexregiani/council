@@ -162,7 +162,12 @@ export async function brokerSeal(c: Settings, s: Seal) {
 }
 export async function health(file: string) {
   const c = clientSettings(file);
-  const info = await brokerCall<ReturnType<Ledger["status"]>>(c, "check", {}, Date.now() + 8000);
+  const info = await brokerCall<ReturnType<Ledger["status"]> & { chatGptReady?: boolean }>(
+    c,
+    "check",
+    {},
+    Date.now() + 8000,
+  );
   requireThat(
     info.policyHash === c.trust.policyHash && info.blocked === false,
     "Gateway policy mismatch or unreconciled spending.",
@@ -177,6 +182,8 @@ export async function health(file: string) {
       revision: p.revision,
       provider: p.provider,
       rateCard: p.rateCard,
+      funding: p.funding ?? "api",
+      ready: p.funding !== "chatgpt-plan" || info.chatGptReady === true,
       expiresAt: p.expiresAt,
       maximum: envelope(p),
     };

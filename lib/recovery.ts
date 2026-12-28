@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -28,6 +29,16 @@ const save = (dir: string, value: Pause) => {
     recordTrial(dir, value.state === "cancelled" ? "cancelled" : value.state === "exhausted" ? "expired" :
       value.state === "manual" ? "failed" : "paused", value.kind);
 };
+function retryDeadline(dir: string, firstPause: number) {
+  const path = join(dir, "control", "policy.json");
+  const windowEnd = firstPause + WINDOW_MS;
+  if (!existsSync(path)) return windowEnd;
+  try {
+    const { deadline } = JSON.parse(readFileSync(path, "utf8"));
+    return Number.isSafeInteger(deadline) && deadline > 0 ? Math.min(windowEnd, deadline) : 0;
+  } catch { return 0; }
+}
+
 const finished = (dir: string) => existsSync(join(dir, basename(dirname(dir)) === "runs" ? "result.html" : "benchmark.json"));
 const autoState = (p: Pick<Pause, "state">) => p.state === "scheduled" || p.state === "retrying";
 
@@ -107,7 +118,7 @@ export async function withRecovery<T>(dir: string, automatic: boolean, disabled:
         throw new Error("Worker and initiating T3 configurations differ.");
       }
       if (!Number.isSafeInteger(used) || used < 0 || used >= MAX_RETRIES || !Number.isFinite(firstPause) ||
-          firstPause > now || now >= firstPause + WINDOW_MS) {
+          firstPause > now || now >= retryDeadline(dir, firstPause)) {
         save(dir, { ...previous, state: "exhausted", nextAt: undefined });
         notify(dir, "Automatic retry budget expired. Manual review needed.");
         throw new Error("Retry budget expired.");
@@ -120,7 +131,7 @@ export async function withRecovery<T>(dir: string, automatic: boolean, disabled:
         } catch {
           const count = (previous.offlineChecks ?? 0) + 1;
           const at = Date.now();
-          const deadline = firstPause + WINDOW_MS;
+          const deadline = retryDeadline(dir, firstPause);
           const nextAt = count < MAX_OFFLINE_CHECKS && at < deadline
             ? Math.min(at + 600_000 * 2 ** Math.min(count - 1, 2), deadline) : undefined;
           save(dir, { ...previous, at: new Date(at).toISOString(), offlineChecks: count, nextAt,
@@ -130,7 +141,7 @@ export async function withRecovery<T>(dir: string, automatic: boolean, disabled:
           throw new Error("T3 unavailable. No provider attempt made.");
         }
       }
-      if (Date.now() >= firstPause + WINDOW_MS) {
+      if (Date.now() >= retryDeadline(dir, firstPause)) {
         save(dir, { ...previous, state: "exhausted", nextAt: undefined });
         notify(dir, "Automatic retry budget expired. Manual review needed.");
         throw new Error("Retry budget expired.");
@@ -156,7 +167,11 @@ export async function withRecovery<T>(dir: string, automatic: boolean, disabled:
       const at = Date.now();
       const since = previous?.firstPause ?? at;
       const kind = limitKind(reason) ?? "failure";
-      const nextAt = disabled ? undefined : retryTime(reason, at, since, used);
+      const base = disabled ? undefined : retryTime(reason, at, since, used);
+      // Add delay after the provider's lower bound. The queue persists this
+      // choice so workers do not redraw it or skip the original deadline.
+      const jittered = base === undefined ? undefined : base + randomInt(0, 30001);
+      const nextAt = jittered !== undefined && jittered < retryDeadline(dir, since) ? jittered : undefined;
       const state = nextAt ? "scheduled" : !disabled && ["quota", "rate", "offline"].includes(kind) ? "exhausted" : "manual";
       const hint = recoveryHint(reason);
       save(dir, { runtime: runtime(), at: new Date(at).toISOString(), firstPause: since, kind, reason, command, hint, used, nextAt, state });

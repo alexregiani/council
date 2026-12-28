@@ -287,7 +287,7 @@ test("automatic resume targets the paused run exactly once even if a newer run e
   const first = run();
   const file = join(first, "pause.json");
   const p = JSON.parse(readFileSync(file, "utf8"));
-  assert.equal(p.nextAt - p.firstPause, 11552000);
+  assert.ok(p.nextAt - p.firstPause >= 11552000 && p.nextAt - p.firstPause <= 11582000);
   const before = calls().length;
   assert.equal(council("retry-due").status, 0);
   assert.equal(calls().length, before);
@@ -323,7 +323,7 @@ test("provider reset in a separate T3 warning belongs only to the failed run and
   const result = council("start", "trip", "--require-all");
   assert.equal(result.status, 1);
   const p = JSON.parse(readFileSync(join(run(), "pause.json"), "utf8"));
-  assert.equal(p.nextAt >= before + 11552000 && p.nextAt <= Date.now() + 11552000, true);
+  assert.ok(p.nextAt >= before + 11552000 && p.nextAt <= Date.now() + 11582000);
   assert.doesNotMatch(p.reason, /upgrade your subscription/);
   assert.equal(JSON.parse(council("notifications").stdout)[0].desktop, "disabled");
 });

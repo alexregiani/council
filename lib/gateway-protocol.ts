@@ -41,7 +41,7 @@ export type Proof = {
     at: number;
     policyHash: string;
     runId: string;
-    kind: "reserve" | "finish" | "unknown" | "seal" | "init";
+    kind: "reserve" | "finish" | "unknown" | "seal" | "init" | "release-pause";
     id: string;
     data: Record<string, unknown>;
   };

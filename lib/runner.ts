@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {limitKind, resetTime} from "./availability.ts";
 import * as briefs from "./briefs.ts";
-import {brokerMode} from "./gateway-client.ts";
+import { brokerMode, clientSettings } from "./gateway-client.ts";
 import {
   assertHarnessWalls,
   cleanupStageHarness,
@@ -563,9 +563,27 @@ export const createSessionRunner = (
   const contributors = new Set([...(state.contributors??[]),...state.slots.map(s=>s.originalSeatId)]);
   const attempted = new Set<string>();
 
+  const profiles = brokerMode() && run.fallbacks?.length
+    ? clientSettings(process.env.COUNCIL_GATEWAY!).terms.profiles
+    : undefined;
+  const fundingOf = (seat: Seat) => {
+    const profile = profiles?.find(p => p.instance === seat.instance && p.model === seat.model &&
+      isDeepStrictEqual(p.options, seat.options));
+    return profile ? profile.funding ?? "api" : undefined;
+  };
+  const sameFunding = (original: Seat, candidate: Seat) => {
+    if (!profiles) return true;
+    const funding = fundingOf(original);
+    return funding !== undefined && fundingOf(candidate) === funding;
+  };
+
   // Reapply any persisted Round-1 slot substitutions on resume so roles and slot order stay identical.
   for (const slot of state.slots) {
     if (slot.activeSeatId !== slot.originalSeatId) {
+      const original = allSeatsById.get(slot.originalSeatId);
+      const replacement = allSeatsById.get(slot.activeSeatId);
+      if (profiles && (!original || !replacement || !sameFunding(original, replacement)))
+        throw new Error("Persisted reviewer failover changed billing source.");
       if (roles?.[slot.originalSeatId] && !roles[slot.activeSeatId]) {
         roles[slot.activeSeatId] = roles[slot.originalSeatId];
       }
@@ -617,7 +635,7 @@ export const createSessionRunner = (
       if (state.triedBackups.includes(candidate.id) && (!retryAt || retryAt > Date.now())) continue;
       if (occupied.has(candidate.id)) continue;
       const original = allSeatsById.get(state.slots[slotIdx].originalSeatId)!;
-      if (preserveFamily(run) && !equivalentBackup(original, candidate)) continue;
+      if (!sameFunding(original, candidate) || (preserveFamily(run) && !equivalentBackup(original, candidate))) continue;
       attempted.add(candidate.id);
       if (state.retryableBackups) delete state.retryableBackups[candidate.id];
       if (!state.triedBackups.includes(candidate.id)) state.triedBackups.push(candidate.id);
@@ -655,6 +673,7 @@ export const createSessionRunner = (
     const gone: { seat: string; reason: string }[] = [];
     const unfilled: string[] = [];
 
+    const clearQueue = tools.telemetry?.queue(targets.map(seat => ({ step: `${name}-${seat.id}`, seat })));
     await Promise.all(
       targets.map(async (seat) => {
         const slotIdx = state.slots.findIndex((s) => s.activeSeatId === seat.id);
@@ -697,7 +716,7 @@ export const createSessionRunner = (
           if (!resolved) unfilled.push(seat.id);
         }
       }),
-    );
+    ).finally(clearQueue);
 
     for (const id of Object.keys(given)) contributors.add(id);
     state.contributors = [...contributors].sort();
@@ -765,7 +784,7 @@ export const createSessionRunner = (
 
     if (run.failover && run.fallbacks) {
       const backups = run.fallbacks
-        .filter((f) => !preserveFamily(run) || equivalentBackup(primaryArbiter, f))
+        .filter((f) => sameFunding(primaryArbiter, f) && (!preserveFamily(run) || equivalentBackup(primaryArbiter, f)))
         .filter((f) => eligibleBackup(f) && !orderedCandidates.some((c) => c.id === f.id))
         .sort((a, b) => {
           const score = (s: Seat) =>
@@ -777,12 +796,15 @@ export const createSessionRunner = (
 
     let lastError: unknown;
     for (const candidate of orderedCandidates) {
+      if (candidate.id !== primaryArbiter.id && !sameFunding(primaryArbiter, candidate))
+        throw new Error("Persisted arbiter failover changed billing source.");
       if ((candidate.id !== primaryArbiter.id || preserveFamily(run)) && !eligibleBackup(candidate)) continue;
       state.effectiveArbiterId = candidate.id;
       persistState();
       try {
         // Always isolate Arbiter in a fresh thread (overrideThread: null).
-        const value = await get<A>("4-arbiter", candidate, brief, schema, flaw, null);
+        const clearQueue = tools.telemetry?.queue([{ step: "4-arbiter", seat: candidate }]);
+        const value = await get<A>("4-arbiter", candidate, brief, schema, flaw, null).finally(clearQueue);
         return { seat: candidate, value };
       } catch (error) {
         lastError = new Error(`Arbiter ${candidate.id} (${candidate.model}): ${(error as Error).message}`);

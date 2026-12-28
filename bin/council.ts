@@ -38,6 +38,8 @@ import { connectBroker, loadConnection, preflightProfiles, usage as readUsage } 
 import { checkClaims,loadClaims } from "../lib/claims.ts";
 import { completeArchive, attestArchive, verifyArchive } from "../lib/archive.ts";
 import { brokerMode, health } from "../lib/gateway-client.ts";
+import { setDashboardStage } from "../lib/live-status.ts";
+import { LiveView, selectLiveRun, terminalLive, watchLive } from "../lib/live-view.ts";
 import { checkT3 } from "../lib/t3.ts";
 import { compileRunTelemetry, exportRunTelemetryFiles, inferModelFamily, toCsv } from "../lib/telemetry.ts";
 import { allocate, enforceSeparation, type ScheduleOptions } from "../lib/rotation.ts";
@@ -109,6 +111,7 @@ COMMANDS
   council gateway-check                 Check the pinned broker and budget ledger without a provider call
   council verify-archive <run-dir>       Verify local evidence and any signed gateway archive seal
   council attest-archive <run-dir>       Recover a lost seal from the original broker without model calls
+  council watch <case-or-run-dir>        Follow live turns, verified usage and cached quota. Add --once for a snapshot
   council usage <run-dir>                Inspect turn budgets, receipts and measured provider costs
   council register-study <plan> <file>   Freeze one contrast and case schedule before enrollment
   council study-status <file>            Show every scheduled repeat, including missing trials
@@ -141,6 +144,8 @@ COMMANDS
   council help  (or --help / -h)        Show this cheat sheet
 
 LIVE EXECUTION
+  Direct T3 runs use your configured subscription or API-key instances when no gateway is configured.
+  Multiple seats can share an instance. Use unique seat IDs. Strict and holdout schedules need distinct model families.
   Consequential work and benchmarks require risk.json and a restricted COUNCIL_GATEWAY.
   See GATEWAY.md for the text-only API broker, separate credentials and spending limits.
   See OPERATIONS.md for receipts, risk declarations and studies.
@@ -170,6 +175,7 @@ KEY OPTIONS
   --seats-file <path>                   Use a custom roster JSON for this run without editing seats.json
   --shard                               Run Sharded Swarm Pre-Scan across sections/sheets/files on huge dossiers
   --failover                            Allow substitutes at initial review or judgment (same model for high stakes)
+  --live / --no-live                     Force live progress or disable the terminal dashboard
   --no-auto-resume                      Leave quota pauses for manual resumption only
   --require-all                         Pause on missing reviewers (automatic for high stakes and benchmarks)
   --web / --no-web                      Enable web search (off by default on start; on by default on self-improve)
@@ -355,6 +361,7 @@ const installGlobal = (): void => {
 };
 
 type StartOpts = {
+  live?: boolean;
   preview?: boolean;
   noAutoResume?: boolean;
   requireAll?: boolean;
@@ -409,7 +416,7 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   const config = { ...rawConfig, arbiter: resolveArbiterOverride(opts.arbiterOverride, rawConfig) };
   validateRoster(config);
   validateRouting(opts.routing ?? {}, config);
-  if (!opts.preview) await checkT3(root);
+  if (!opts.preview && !brokerMode()) await checkT3(root);
 
   const rawMode = (opts.mode ?? parsed.mode ?? "council").toLowerCase();
   if (rawMode !== "council" && rawMode !== "tribunal") {
@@ -540,10 +547,10 @@ const start = async (name: string, opts: StartOpts): Promise<void> => {
   if (schedule.shadow) console.log(JSON.stringify(schedule.shadow));
   for (const warning of warnings) console.log(`Note: ${warning}`);
   console.log(`How far it is: ${join(dir, "log.txt")}`);
-  await carryOut(run, false, opts.noAutoResume);
+  await carryOut(run, false, opts.noAutoResume, opts.live);
 };
 
-const resume = async (name: string, selected?: string, automatic = false, disabled = false): Promise<void> => {
+const resume = async (name: string, selected?: string, automatic = false, disabled = false, live = false): Promise<void> => {
   const runs = join(root, "cases", name, "runs");
   const last = existsSync(runs)
     ? readdirSync(runs)
@@ -563,21 +570,33 @@ const resume = async (name: string, selected?: string, automatic = false, disabl
     throw new Error("Run settings or role assignments changed. Restore the original run or start a new one.");
   validateRoster({ seats: run.seats, arbiter: run.arbiter, fallbacks: run.fallbacks });
   if (run.dir !== join(runs, last) || run.id !== name + "/" + last || run.root !== root) throw new Error("Checkpoint identity mismatch.");
-  await carryOut(run, automatic, disabled);
+  await carryOut(run, automatic, disabled, live);
 };
 
-const carryOut = async (run: Run, automatic = false, disabled = false): Promise<void> => {
+const carryOut = async (run: Run, automatic = false, disabled = false, live = false): Promise<void> => {
+  let view: LiveView | undefined;
   try {
-    await withRecovery(run.dir, automatic, disabled, () => executeRun(run), () => checkT3(root));
+    await withRecovery(run.dir, automatic, disabled, async () => {
+      view = live ? new LiveView(run.dir).start() : undefined;
+      try { await executeRun(run, view); } finally { view?.close(false); }
+    }, () => checkT3(root));
   } catch (error) {
     throw new Error(`\n${failed(run.title, errorText(error))}`);
+  } finally {
+    view?.summary();
   }
 };
 
-const executeRun = async (run: Run): Promise<void> => {
+const executeRun = async (run: Run, view?: LiveView): Promise<void> => {
   const { dir, title } = run;
   const mode: Mode = run.mode ?? "council";
-  const note = (line: string) => appendFileSync(join(dir, "log.txt"), `${new Date().toTimeString().slice(0, 8)} ${line}\n`);
+  const note = (line: string) => {
+    appendFileSync(join(dir, "log.txt"), `${new Date().toTimeString().slice(0, 8)} ${line}\n`);
+    view?.log(line);
+  };
+  const stage = (label: string) => { setDashboardStage(dir, label); view?.refresh(); };
+  const warnings: string[] = [];
+  stage("Checking inputs and model access");
   if (fingerprint(join(dir, "dossier")) !== run.contextId) throw new Error("Run dossier changed. Start a new run.");
   const dossier = join(dir, "dossier");
   if (run.dossierIdentity && JSON.stringify(run.dossierIdentity) !== JSON.stringify(dossierIdentity(dossier)))
@@ -591,7 +610,7 @@ const executeRun = async (run: Run): Promise<void> => {
     if(report) writeAtomic(join(dir,"assertions.json"),JSON.stringify(report,null,2));
     return report?.checks??[];
   };
-  preflightProfiles([...run.seats, ...(run.arbiter ? [run.arbiter] : []), ...(run.fallbacks ?? [])], run.web);
+  await preflightProfiles([...run.seats, ...(run.arbiter ? [run.arbiter] : []), ...(run.fallbacks ?? [])], run.web);
   const stageDir = prepareIsolatedStage(dir);
   const task = readFileSync(join(dir, "dossier", "case.md"), "utf8");
   const isolatedRun: Run = { ...run, stageDir };
@@ -599,12 +618,14 @@ const executeRun = async (run: Run): Promise<void> => {
   const tools = createCliTools({ root, run: isolatedRun, state, note });
 
   try {
+    stage("Deliberation");
     const sandboxDir = resolveSandboxDir(root);
     if (mode === "tribunal") {
       const result = await holdTribunal(isolatedRun, tools);
+      stage("Verifying result and exporting files");
       assertHarnessWalls({ root, runDir: dir, stageDir, contextId: run.contextId, expectedIdentity: run.dossierIdentity });
       const telemetry = compileRunTelemetry(isolatedRun, tools.telemetry!.snapshot(), result, "tribunal");
-      if (result.absent.length) console.warn("Review coverage changed: " + result.absent.map(a => a.seat + " — " + a.reason).join(" | "));
+      if (result.absent.length) warnings.push("Review coverage changed: " + result.absent.map(a => a.seat + " — " + a.reason).join(" | "));
       result.telemetry = telemetry;
       const verifiedArtifacts = exportVerifiedArtifacts(dir, title, result.answer, task);
       verifiedArtifacts.checks.push(...assertions(result.answer), {
@@ -615,13 +636,16 @@ const executeRun = async (run: Run): Promise<void> => {
       });
       result.artifacts = exportRunTelemetryFiles(dir, telemetry, verifiedArtifacts);
       reconcileVerification(result);
-      if (result.verification?.status === "pending_review") console.warn("Human review required. " + result.verification.reasons?.join(" "));
+      if (result.verification?.status === "pending_review") warnings.push("Human review required. " + result.verification.reasons?.join(" "));
       writeAtomic(join(dir, "result.json"), JSON.stringify(result, null, 2));
       writeAtomic(join(dir, "blackboard.md"), blackboardText(result));
       writeAtomic(join(dir, "result.md"), tribunalText(result));
       writeAtomic(join(dir, "answer.md"), `${result.answer.trim()}\n`);
       writeAtomic(join(dir, "result.html"), tribunalPage(result));
+      stage("Sealing evidence");
       await completeArchive(dir);
+      view?.close(false);
+      for (const warning of warnings) console.warn(warning);
       console.log(
         `\n${deliver(
           title,
@@ -632,6 +656,7 @@ const executeRun = async (run: Run): Promise<void> => {
       );
     } else {
       const result = await hold(isolatedRun, tools);
+      stage("Verifying result and exporting files");
       assertHarnessWalls({ root, runDir: dir, stageDir, contextId: run.contextId, expectedIdentity: run.dossierIdentity });
       const artifacts = exportVerifiedArtifacts(dir, title, result.answer, task);
       artifacts.checks.push(...assertions(result.answer), {
@@ -643,23 +668,26 @@ const executeRun = async (run: Run): Promise<void> => {
       if(highStakes(run)) {
         result.winner=null;
         result.unsure.push("Consequential action requires independent evidence and human authorization.");
-        console.warn("Human review required. No action authorized.");
+        warnings.push("Human review required. No action authorized.");
       }
       if (artifacts.checks.some(c => !c.passed)) {
         result.winner = null;
         result.tied = false;
         result.unsure.push("Failed deterministic checks. Human review required.");
-        console.warn("Failed deterministic checks. Human review required.");
+        warnings.push("Failed deterministic checks. Human review required.");
       }
       const telemetry = compileRunTelemetry(isolatedRun, tools.telemetry!.snapshot(), result, "council");
-      if (result.absent.length) console.warn("Review coverage changed: " + result.absent.map(a => a.seat + " — " + a.reason).join(" | "));
+      if (result.absent.length) warnings.push("Review coverage changed: " + result.absent.map(a => a.seat + " — " + a.reason).join(" | "));
       result.telemetry = telemetry;
       result.artifacts = exportRunTelemetryFiles(dir, telemetry, artifacts);
       writeAtomic(join(dir, "result.json"), JSON.stringify(result, null, 2));
       writeAtomic(join(dir, "result.md"), text(result));
       writeAtomic(join(dir, "answer.md"), `${result.answer.trim()}\n`);
       writeAtomic(join(dir, "result.html"), page(result));
+      stage("Sealing evidence");
       await completeArchive(dir);
+      view?.close(false);
+      for (const warning of warnings) console.warn(warning);
       console.log(
         `\n${deliver(
           title,
@@ -695,6 +723,7 @@ const SELF_AUDIT_MAPPINGS: { src: string; dest: string }[] = [
 const selfImprove = async ({
   seatsFile,
   noAutoResume,
+  live,
   focus = "",
   web = true,
   failover = false,
@@ -703,6 +732,7 @@ const selfImprove = async ({
   noRubric = false,
 }: {
   noAutoResume?: boolean;
+  live?: boolean;
   focus?: string;
   seatsFile?: string;
   web?: boolean;
@@ -788,6 +818,7 @@ ${focusSection}
     reversible:true,maxExposureMinor:0,currency:"USD",actions:[],language:"en",jurisdiction:"internal"}));
   await start(caseName, {
     noAutoResume,
+    live,
     web,
     failover,
     quick: false,
@@ -824,6 +855,9 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
       "pin-roles": { type: "boolean", default: false },
       resume: { type: "boolean", default: false },
       "no-auto-resume": { type: "boolean", default: false },
+      live: { type: "boolean", default: false },
+      "no-live": { type: "boolean", default: false },
+      once: { type: "boolean", default: false },
       "require-all": { type: "boolean", default: false },
       run: { type: "string" },
       key: { type: "string" },
@@ -866,8 +900,11 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
   });
   const [command, name, secondPositional] = positionals;
   if (values.help || command === "help" || command === undefined) return showHelp();
+  if (values.live && values["no-live"]) throw new Error("Choose --live or --no-live.");
+  if (values.once && command !== "watch") throw new Error("--once applies to council watch.");
+  const live = !automatic && !values["no-live"] && (!!values.live || terminalLive());
   if (["plan", "start", "resume", "retry-due", "benchmark", "calibrate", "self-improve", "doctor", "gateway-check",
-      "verify-archive", "attest-archive", "usage", "grade", "grade-roles", "study-status", "compare", "stats", "router", "evolve-check"].includes(command))
+      "verify-archive", "attest-archive", "usage", "watch", "grade", "grade-roles", "study-status", "compare", "stats", "router", "evolve-check"].includes(command))
     loadConnection(root);
   if (values["dry-run"] && (!["plan", "start", "self-improve", "benchmark"].includes(command) || values.resume)) {
     throw new Error("Use council plan <case> to preview model selection without launching provider threads.");
@@ -936,6 +973,11 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
     if(!name)throw new Error("Specify a run or benchmark directory.");
     if(command==="attest-archive")await attestArchive(resolve(name));
     console.log(JSON.stringify({digest:verifyArchive(resolve(name))}));
+    return;
+  }
+  if (command === "watch") {
+    if (!name) throw new Error("Use council watch <case-or-run-directory> [--once].");
+    await watchLive(selectLiveRun(root, name, values.run), !!values.once);
     return;
   }
   if(command==="usage") {
@@ -1033,7 +1075,7 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
       if (!existsSync(seatsPath)) throw new Error(`Seats config not found: ${seatsPath}`);
       const rawConfig = JSON.parse(readFileSync(seatsPath, "utf8")) as SeatsConfig;
       seatsConfig = { ...rawConfig, arbiter: resolveArbiterOverride(values.arbiter, rawConfig) };
-      if (!values["dry-run"]) await checkT3(root);
+      if (!values["dry-run"] && !brokerMode()) await checkT3(root);
     }
     const parsedMethods = (values.methods ?? "solo,council,tribunal")
       .split(",")
@@ -1058,7 +1100,7 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
     const preview = !!values["dry-run"];
     const benchDir = preview ? mkdtempSync(join(root, "cases", name, ".bench-plan-")) :
       experimentDirectory(root, name, calibration, values.resume, values.run);
-    const execute = async () => {
+    const execute = async (view?: LiveView) => {
       if (values.resume) {
         seatsConfig = JSON.parse(readFileSync(join(benchDir, "routing.json"), "utf8")).contenders;
       }
@@ -1084,7 +1126,7 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
         noRubric: values["no-rubric"],
         noVerify: values["no-verify"],
         resume: values.resume,
-        note: (line) => console.log(`[bench] ${line}`),
+        note: (line) => view ? view.log(line) : console.log(`[bench] ${line}`),
       });
     };
     if (preview) {
@@ -1096,7 +1138,11 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
       }
       return;
     }
-    const response = await withRecovery(benchDir, automatic, values["no-auto-resume"], execute, () => checkT3(root));
+    let view: LiveView | undefined;
+    const response = await withRecovery(benchDir, automatic, values["no-auto-resume"], async () => {
+      view = live ? new LiveView(benchDir).start() : undefined;
+      try { return await execute(view); } finally { view?.close(false); }
+    }, () => checkT3(root)).finally(() => view?.summary());
     if ("preview" in response) throw new Error("Unexpected preview");
     const { result } = response;
     if (calibration) {
@@ -1116,6 +1162,7 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
     return selfImprove({
       seatsFile: values["seats-file"],
       noAutoResume: values["no-auto-resume"],
+      live,
       focus: values.focus ?? "",
       web: !values["no-web"] && (!brokerMode() || values.web),
       failover: values.failover,
@@ -1127,6 +1174,7 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
   if (name !== undefined && (command === "start" || command === "plan")) {
     return start(name, {
       noAutoResume: values["no-auto-resume"],
+      live,
       requireAll: values["require-all"],
       preview: command === "plan" || values["dry-run"],
       routing: assessment, schedule,
@@ -1146,7 +1194,7 @@ const main = async (args = process.argv.slice(2), automatic = false): Promise<vo
       assigns: values.assign,
     });
   }
-  if (name !== undefined && command === "resume") return resume(name, values.run, automatic, values["no-auto-resume"]);
+  if (name !== undefined && command === "resume") return resume(name, values.run, automatic, values["no-auto-resume"], live);
   throw new Error(
     `Usage: node bin/council.ts start|plan <case> [--routing auto|fixed] [--difficulty low|medium|high] [--risk low|medium|high] [--responsibility low|medium|high] [--mode council|tribunal] [--preset <${Object.keys(PRESETS).join("|")}>] [--perspective "..."] [--role "Title::Lens::Mandate"] [--assign <seat>=<role>] [--pin-roles] [--arbiter <seatId>] [--seats-file <path>] [--shard] [--no-verify] [--web] [--failover] [--quick] [--no-rubric], or: router, calibrate <case> [--mode council|tribunal] [--resume], benchmark <case> [--methods solo,council,tribunal] [--solo <seatIds>] [--resume], stats, doctor, self-improve [--focus "..."] [--no-web] [--failover] [--shard], resume <case>, presets, install-global, help`,
   );

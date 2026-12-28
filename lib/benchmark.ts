@@ -1,3 +1,4 @@
+import { setDashboardStage } from "./live-status.ts";
 // Blind preference experiments. Judge scores are descriptive and cannot certify correctness.
 import { randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -1421,7 +1422,7 @@ export const runBenchmarkSuite = async ({
     } else if (methods.includes("solo") || methods.includes("bo3")) {
       participants.push(...plan.contenders.seats.filter(s => !soloFilter || soloFilter.includes(s.id)));
     }
-    preflightProfiles(participants, web);
+    await preflightProfiles(participants, web, !!registration || !!calibration);
   }
   if(registration) {
     const expected=registration.plan.cases.find(c=>c.dossier===identity.contentSha256)!;
@@ -1441,7 +1442,7 @@ export const runBenchmarkSuite = async ({
   const experimentDigest = sha256(JSON.stringify({ benchmarkId, identity, plan, protocolDigest, provenance }));
   const lockPath = join(benchDir, "experiment.json");
   if (resume && (!saved || !existsSync(lockPath))) throw new Error("Unbound legacy benchmark. Start a new experiment.");
-  const lock: { experimentDigest: string; attempts: string[]; drafts: Record<string, string>; grading?: string; observationHash?: string; benchmarkHash?: string } =
+  const lock: { experimentDigest: string; attempts: string[]; drafts: Record<string, string>; displayPlan?: { arms: string[]; judges: string[]; outside?: string[] }; grading?: string; observationHash?: string; benchmarkHash?: string } =
     resume ? JSON.parse(readFileSync(lockPath, "utf8")) : { experimentDigest, attempts: [], drafts: {} };
   if (lock.experimentDigest !== experimentDigest || (resume && !lock.attempts?.length))
     throw new Error("Experiment settings, dossier, index or protocol changed. Start a new experiment.");
@@ -1529,8 +1530,10 @@ export const runBenchmarkSuite = async ({
           };
           const tools: Tools = createCliTools({ root, run: soloRun, state, note });
           try {
+            const step = `1-solo-${seat.id}`;
+            const clearQueue = tools.telemetry?.queue([{ step, seat }]);
             const sub = await tools.askValidated!<{ contextId: string; answer: string; confidence: number }>(
-              `1-solo-${seat.id}`,
+              step,
               seat,
               soloBrief(soloRun),
               SOLO_SCHEMA,
@@ -1540,7 +1543,7 @@ export const runBenchmarkSuite = async ({
                   : v.answer.trim() === ""
                     ? "answer is empty."
                     : null,
-            );
+            ).finally(clearQueue);
             const answer = sub.value.answer.trim();
             writeAtomic(join(cDir, "answer.md"), `${answer}\n`);
             const pseudoResult = {
@@ -1632,10 +1635,15 @@ export const runBenchmarkSuite = async ({
           };
           const tools: Tools = createCliTools({ root, run: bo3Run, state, note });
           try {
+            const drafts = authors.map((author, k) => ({
+              step: `1-${method}-d${k + 1}-${author.id}`,
+              seat: author,
+            }));
+            const clearDraftQueue = tools.telemetry?.queue(drafts);
             const settledDrafts = await Promise.allSettled(
-              authors.map((author,k) =>
+              drafts.map(({ step, seat: author }) =>
                 tools.askValidated!<{ contextId: string; answer: string; confidence: number }>(
-                  `1-${method}-d${k+1}-${author.id}`,
+                  step,
                   author,
                   soloBrief(bo3Run),
                   SOLO_SCHEMA,
@@ -1647,7 +1655,7 @@ export const runBenchmarkSuite = async ({
                         : null,
                 ),
               ),
-            );
+            ).finally(clearDraftQueue);
             // Let every worker finish checkpointing before handling a quota pause or error.
             const draftSubs = settledDrafts.map(result => {
               if (result.status === "rejected") throw result.reason;
@@ -1673,6 +1681,8 @@ export const runBenchmarkSuite = async ({
               `${method}-candidates-${sha256(JSON.stringify([state.aliasSeed, seat.id])).slice(0, 16)}`,
               `# Independent drafts (${names.join(", ")})\n\n${candidateBlocks.join("\n\n---\n\n")}\n`,
             );
+            const selectorStep = `2-${method}-select-${seat.id}`;
+            const clearSelectorQueue = tools.telemetry?.queue([{ step: selectorStep, seat }]);
             const selected = await tools.askValidated!<{
               contextId: string;
               selectedDraft: string;
@@ -1680,7 +1690,7 @@ export const runBenchmarkSuite = async ({
               answer: string;
               confidence: number;
             }>(
-              `2-${method}-select-${seat.id}`,
+              selectorStep,
               seat,
               selectBrief(bo3Run, candidatesPaper,names),
               selectionSchema(names),
@@ -1694,7 +1704,7 @@ export const runBenchmarkSuite = async ({
                       : v.answer.trim() === ""
                         ? "answer is empty."
                         : null,
-            );
+            ).finally(clearSelectorQueue);
             const answer = selected.value.answer.trim();
             writeAtomic(join(cDir, "answer.md"), `${answer}\n`);
             const pseudoResult = {
@@ -1805,6 +1815,13 @@ export const runBenchmarkSuite = async ({
   if(registration && ![registration.plan.baseline,registration.plan.candidate].every(id=>armTasks.some(a=>a.contenderId===id)))
     throw new Error("Missing preregistered contrast.");
   const scheduledArms = effectiveArmOrder === "shuffled" ? shuffle(armTasks, `${plan.seeds.aliasSeed}/arm-order`) : armTasks;
+  lock.displayPlan = {
+    arms: scheduledArms.map(arm => arm.contenderId),
+    judges: [false, ...(plan.allocation.judgeOrder === "paired" ? [true] : [])]
+      .flatMap(reversed => judgePool.map(judge => (reversed ? "reversed-" : "judge-") + judge.id)),
+  };
+  saveLock();
+  setDashboardStage(benchDir, "Running benchmark arms");
   const completedArms: { canonicalIndex: number; record: ContenderRunRecord }[] = [];
   for (const arm of scheduledArms) {
     completedArms.push({ canonicalIndex: arm.canonicalIndex, record: await arm.run() });
@@ -1825,7 +1842,14 @@ export const runBenchmarkSuite = async ({
     throw new Error("A benchmark needs at least 2 contenders to compare.");
   }
 
+  setDashboardStage(benchDir, "Blind judging");
   // Blind judging panel. The selected judges can overlap with the contestants.
+  const participatingFamilies = new Set(contenderRecords.flatMap(c => c.contributorFamilies ??
+    (c.primaryFamily === "multi" ? ["other" as const] : [c.primaryFamily])));
+  lock.displayPlan.outside = judgePool.filter(seat => {
+    const family = inferModelFamily(seat);
+    return family !== "other" && !participatingFamilies.has("other") && !participatingFamilies.has(family);
+  }).map(seat => "judge-" + seat.id);
   const judgeState = loadOrCreateState(benchDir, judgePool);
   const grading = sha256(JSON.stringify([experimentDigest, judgeState.aliasSeed,
     contenderRecords.map(c => [c.contenderId, lock.drafts[c.contenderId], sha256(c.answer)])]));
@@ -1860,7 +1884,7 @@ export const runBenchmarkSuite = async ({
     const schema = blindJudgeSchema(LETTERS);
     const step = reverse ? `reversed-${judge.id}` : `judge-${judge.id}`;
     return {
-      step, cached: existsSync(join(benchDir, "steps", step + ".json")),
+      step, judge, cached: existsSync(join(benchDir, "steps", step + ".json")),
       async evaluate() {
         // Each new thread sees just its assigned paper, including on a reversed pass.
         const stageDir = prepareIsolatedStage(benchDir);
@@ -1892,7 +1916,10 @@ export const runBenchmarkSuite = async ({
   const restored = await Promise.all(jobs.map(job => job.cached ? job.evaluate() : undefined));
   const batch = async (offset: number) => {
     const slice = jobs.slice(offset, offset + judgePool.length);
-    const settled = await Promise.allSettled(slice.map((job, i) => restored[offset + i] ?? job.evaluate()));
+    const clearQueue = recorder.queue(slice.filter((_, i) => !restored[offset + i])
+      .map(job => ({ step: job.step, seat: job.judge })));
+    const settled = await Promise.allSettled(slice.map((job, i) => restored[offset + i] ?? job.evaluate()))
+      .finally(clearQueue);
     const failures = settled.flatMap((r, i) => r.status === "rejected" ? [slice[i].step + " — " + String(r.reason)] : []);
     if (failures.length) throw new Error("Blind judging incomplete. " + failures.join(" | "));
     return settled.flatMap(r => r.status === "fulfilled" ? [r.value] : []);
@@ -1965,9 +1992,11 @@ export const runBenchmarkSuite = async ({
     writeAtomic(join(benchDir, "observation.json"), JSON.stringify(sample, null, 2));
     lock.observationHash=sha256(readFileSync(join(benchDir,"observation.json")));
   }
+  setDashboardStage(benchDir, "Verifying benchmark and exporting reports");
   exportBenchmarkFiles(benchDir, result, contenderRecords);
   lock.benchmarkHash = sha256(readFileSync(join(benchDir, "benchmark.json")));
   saveLock();
+  setDashboardStage(benchDir, "Sealing evidence");
   await completeArchive(benchDir);
   return { benchDir, result };
 };
@@ -2082,7 +2111,7 @@ export const aggregateWorkspaceStats = (root: string) => {
               usageRows.push([id,kind,r.contender,r.id,r.step,r.instance,r.model,r.started,r.ended??null,r.status,u?.actualModel??null,
                 u?.revision??null,u?.requestIds.length??null,u?JSON.stringify(u.requestIds):null,u?.auditId??null,
                 u?.inputTokens??null,u?.cachedInputTokens??null,u?.outputTokens??null,u?.reasoningTokens??null,
-                u?.costMicroUsd??null,u?.rateCard??null,u?.billingBasis??null,r.optionsSha256,r.promptSha256,u?.provider??null,u?.costBasis??null,u?.profileSha256??null,r.proof?.event.seq??null]);
+                u?.costMicroUsd??null,u?.rateCard??null,u?.billingBasis??null,r.optionsSha256,r.promptSha256,u?.provider??null,u?.costBasis??null,u?.profileSha256??null,r.proof?.event.seq??null,u?.funding??null]);
             }
           }
           if (!existsSync(file)) {
@@ -2173,7 +2202,7 @@ export const aggregateWorkspaceStats = (root: string) => {
   add("Trials", "all-trials.csv", TRIAL_HEADERS, trials);
   add("Usage","usage.csv",["trial","kind","arm","dispatch_id","step","instance","requested_model","started_ms","ended_ms",
     "status","actual_model","revision","requests","request_ids","audit_id","input_tokens","cached_input_tokens","output_tokens",
-    "reasoning_tokens","cost_micro_usd","rate_card","billing_basis","options_sha256","prompt_sha256","provider","cost_basis","profile_sha256","gateway_sequence"],usageRows);
+    "reasoning_tokens","cost_micro_usd","rate_card","billing_basis","options_sha256","prompt_sha256","provider","cost_basis","profile_sha256","gateway_sequence","funding"],usageRows);
   add("Billing","billing.csv",["trial","kind","turns","measured_turns","requests","tokens","cost_micro_usd","max_turns",
     "max_tokens","max_cost_micro_usd","deadline_ms"],billing);
   add("AllRuns", "all-runs.csv", ALL_RUNS_HEADERS, runRows);

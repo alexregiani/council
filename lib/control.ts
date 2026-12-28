@@ -5,8 +5,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { denialMessage, type AdmissionDenial } from "./gateway-admission.ts";
+import type { Funding } from "./gateway-funding.ts";
 import type { Seat } from "./types.ts";
-import { route } from "./gateway-providers.ts";
+import { envelope, route } from "./gateway-providers.ts";
 import { brokerMode, brokerTurn, clientSettings, health, snapshot } from "./gateway-client.ts";
 import { hashJson, verifyResult, type Proof, type Trust } from "./gateway-protocol.ts";
 
@@ -53,7 +55,9 @@ export type Meter = {
   outputTokens: number;
   reasoningTokens: number | null;
   provider?: string;
-  costBasis?: "rate_card";
+  costBasis?: "rate_card" | "no_generation";
+  admissionDenied?: AdmissionDenial;
+  funding?: Funding;
   profileSha256?: string;
   costMicroUsd: number;
 };
@@ -179,7 +183,7 @@ export function loadConnection(root: string) {
 
 // Check every planned role before paying the first participant. Dispatch
 // still rechecks the exact request, current limits, expiry and ledger balance.
-export function preflightProfiles(seats: Seat[], web = false) {
+export async function preflightProfiles(seats: Seat[], web = false, requireMetered = false) {
   if (!brokerMode()) return;
   if (web) throw new Error("The text gateway cannot run a web-enabled assignment.");
   const { terms } = clientSettings(process.env.COUNCIL_GATEWAY!);
@@ -187,9 +191,18 @@ export function preflightProfiles(seats: Seat[], web = false) {
   if (caps.wall > terms.maxWallSec) throw new Error("Execution window exceeds gateway policy.");
   const costCap = Math.min(caps.turnMicroUsd!, caps.maxCostMicroUsd!);
   const tokenCap = Math.min(caps.turnTokens!, caps.maxTokens!);
+  const status = await health(process.env.COUNCIL_GATEWAY!);
   for (const { instance, model, options, id } of seats) {
     try {
-      route(terms.profiles, { reservation: { instance, model, costCap, tokenCap }, options });
+      const profile = route(terms.profiles, { reservation: { instance, model, costCap, tokenCap }, options });
+      if (requireMetered && profile.funding === "chatgpt-plan")
+        throw new Error("This study requires metered API costs. ChatGPT plan usage has no cash cost receipt.");
+      if (profile.funding === "chatgpt-plan" && status.chatGptReady !== true)
+        throw new Error("Refresh the approved ChatGPT plan session before running this seat.");
+      const paused = status.providerPauses?.[profile.funding ?? profile.provider];
+      if (paused) throw new Error(denialMessage(paused));
+      if (profile.funding && (status.funding?.[profile.funding]?.remaining ?? 0) < envelope(profile).cost)
+        throw new Error("Included-usage allowance cannot cover this request. Reconcile the provider balance.");
     } catch (err) {
       throw new Error("Gateway cannot admit seat " + id + ". " + (err as Error).message);
     }
@@ -205,7 +218,15 @@ function checkMeter(r: Meter, b: Reservation, signed = false) {
     !identifier(r.auditId) ||
     !identifier(r.revision) ||
     !Array.isArray(r.requestIds) ||
-    !r.requestIds.length ||
+    (!r.requestIds.length && !(signed && r.admissionDenied)) ||
+    (r.admissionDenied !== undefined &&
+      (!signed ||
+        r.costBasis !== "no_generation" ||
+        r.actualModel !== "not-executed" ||
+        r.requestIds.length > 1 ||
+        r.inputTokens !== 0 ||
+        r.outputTokens !== 0 ||
+        r.costMicroUsd !== 0)) ||
     !r.requestIds.every(identifier) ||
     r.isolated !== true ||
     r.enforced !== true ||
@@ -314,7 +335,15 @@ export function usage(dir: string) {
     measured: measured.length,
     providerRequests: complete ? measured.reduce((n, r) => n + r.receipt!.requestIds.length, 0) : null,
     tokens: complete ? measured.reduce((n, r) => n + r.receipt!.inputTokens + r.receipt!.outputTokens, 0) : null,
-    costMicroUsd: complete ? measured.reduce((n, r) => n + r.receipt!.costMicroUsd, 0) : null,
+    costMicroUsd:
+      complete && measured.every((r) => r.receipt!.funding !== "chatgpt-plan")
+        ? measured.reduce((n, r) => n + r.receipt!.costMicroUsd, 0)
+        : null,
+    ...(measured.some((r) => r.receipt!.funding)
+      ? {
+          rateCardCostMicroUsd: complete ? measured.reduce((n, r) => n + r.receipt!.costMicroUsd, 0) : null,
+        }
+      : {}),
     rows,
   };
 }

@@ -4,7 +4,7 @@
 
 T3 Code remains the interface. Council builds the case on a trusted controller. The controller authenticates to a separate broker over mutual TLS. Each approved turn creates one direct HTTPS request to a provider. The broker signs the outcome and keeps an independent record. The controller checks the signature, records the result and obtains an archive seal at completion.
 
-The text gateway supports OpenAI, Anthropic, Google and xAI. It uses dedicated API credentials and separate billing. Existing T3 sign-ins do not provide these credentials. No model receives shell, filesystem, search, connectors, payment, ad-management or other action tools. The gateway cannot run an X campaign.
+The text gateway supports OpenAI, Anthropic, Google and xAI through dedicated API credentials. It can also use eligible ChatGPT plan authorization and subscription-funded API credits from Anthropic and Google. Billing and sign-in are configured on the broker. No model receives shell, filesystem, search, connectors, payment, ad-management or other action tools. The gateway cannot run an X campaign.
 
 ## Validate without a bill
 
@@ -80,6 +80,62 @@ Each entry in `profiles` authorizes exactly one combination of `instance`, `mode
 
 Use `{}` for no options. Each provider uses a single credential per deployment. Different instance names alone do not establish separate billing accounts. The broker has no arbitrary URL, redirect, tool or pass-through options. Check the current provider contracts for [OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create), [Anthropic Messages](https://platform.claude.com/docs/en/api/http/messages/create), [Gemini generation](https://ai.google.dev/api/generate-content) and [xAI Responses](https://docs.x.ai/developers/rest-api-reference/inference/responses).
 
+## Use included subscription allowances
+
+Set up and verify the provider-side spending controls before allowing access. Council checks the approved account, reserves each request against its dedicated allowance and refuses a request that cannot fit. The provider remains authoritative for eligibility, usage resets, credit balances and charges. Council cannot see the provider's live credit balance or detect another app using it.
+
+| Profile funding | Credential | What can cover the request |
+| --- | --- | --- |
+| `chatgpt-plan` | Council's own Sign in with ChatGPT authorization | Usage included in an eligible ChatGPT plan with credit use for Council disabled in ChatGPT |
+| `anthropic-plan-credits` | `COUNCIL_ANTHROPIC_CREDIT_API_KEY` | Monthly credits in a linked Claude Console organization |
+| `google-cloud-credits` | `COUNCIL_GOOGLE_CREDIT_API_KEY` | Eligible Google Developer Program Cloud credits on the billing account used by the Gemini API project |
+| Ordinary API | The provider's ordinary API key variable | The API account's normal billing. This is the only built-in Grok route currently. |
+
+A profile selects exactly one route through its `funding` field. A policy with any included allowance rejects ordinary API profiles by default. Set `allowPaidApi: true` only when the operator has separately approved ordinary API profiles in the same deployment. A request keeps the selected profile when throttled. Council never switches credentials in response to provider quota exhaustion. Separate deployments are preferable when you want different billing policies.
+
+### Claude and Gemini credit-funded API profiles
+
+- **Claude.** On eligible Max, Ultra and Team plans, link a prepaid Console organization to receive the plan's monthly API credits. Use a dedicated organization or reserve an exclusive part of the credit balance for Council. Turn off auto-reload. Accounts with purchased credits can draw from them and invoiced organizations can charge beyond included credits. An allowance-only deployment needs an account configured to stop at its included balance. [Anthropic's monthly API credits](https://support.claude.com/en/articles/17154008-monthly-api-credits-for-max-ultra-and-team-plans)
+- **Gemini.** Confirm which Google Cloud credits cover the exact Gemini API project and check the billing plan. Prepay may require an existing positive prepaid balance before eligible credits apply. Postpay can charge overages. Only configure this route with an independently verified credit allocation, a dedicated project and provider-side controls acceptable to the operator. Council's local ceiling avoids spending past the allocated amount at the approved rates. It cannot prevent a provider charging an already-depleted credit pool. Google Antigravity subscriptions are separate from this route. [Developer Program credit eligibility](https://developers.google.com/profile/help/benefits), [Gemini API billing](https://aistudio.google.com/docs/billing)
+
+Supply the dedicated environment variable from the broker's secret manager. Generate the fingerprint before activation. The command makes no provider requests.
+
+```sh
+node bin/council-gateway.ts credit-pin /private/council-new/broker anthropic-plan-credits
+```
+
+Use that fingerprint in the allowance entry in `broker/policy.json` and set the profile's `funding` to `anthropic-plan-credits`. The example shows the fields to merge into the policy. Substitute the verified remaining credit allocation, provider renewal date and your command's fingerprint. Use `google-cloud-credits` for the Gemini equivalents. The allowance must cover the full per-request reservation and each profile must expire by the verified allowance's expiry.
+
+```json
+{
+  "allowPaidApi": false,
+  "funding": {
+    "anthropic-plan-credits": {
+      "credentialSha256": "<fingerprint from credit-pin>",
+      "maxCostMicroUsd": 5000000,
+      "expiresAt": "<confirmed funding expiry in UTC>"
+    }
+  }
+}
+```
+
+The ledger tracks reserves and reconciled rate-card values separately for each allowance. For recurring credits, reconcile completed usage and provision a new approved policy when the old one expires. A calendar rollover never increases an already-authorized limit.
+
+### ChatGPT plan authorization
+
+On the broker host, run the authorization command in a trusted local terminal. Open the printed URL in your browser on that machine and approve only the intended account and workspace. The command creates its own loopback callback and verifies the returned OpenID identity and inference grant. It makes no generation request. Save the returned fingerprint in the `chatgpt-plan` allowance. Set its expiry to the operator's approved billing review date. The session's printed expiry is a separate, shorter access-token lifetime.
+
+```sh
+node bin/council-gateway.ts chatgpt-login /private/council-new/broker
+node bin/council-gateway.ts chatgpt-refresh /private/council-new/broker
+```
+
+Refresh renews the approved identity without inference. Reauthorize if the refresh grant expires. Keep the authorization files and tokens private. Disconnect Council in ChatGPT settings if authorization should end. In [ChatGPT Settings → Usage](https://chatgpt.com/#settings/usage), disable purchased-credit use for Council and set its plan limits before dispatch. A local cap does not change account settings. Allow the service host to reach the official authentication endpoint for sign-in and refresh and the official Responses endpoint for inference. [OpenAI plan authorization](https://developers.openai.com/siwc/token-sharing-open-source/sign-in), [OpenAI app usage controls](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
+
+Set `funding` to `chatgpt-plan` on an eligible OpenAI profile. Council currently allows `gpt-6.2-sol` and `gpt-6.3-astra` on this route with a specified `reasoningEffort`. The plan endpoint omits the per-request output-limit field. Set `maxOutputTokens` to 128,000 and reserve at least 128,000 as `outputLimit`, the full published generation limit for these models. Set the turn token cap to at least the approved input plus output allowance. Confirm that the selected subscription and exact returned model are eligible, and keep the full generation reserve even for a small prompt. [Plan endpoint limits](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations), [OpenAI model specifications](https://developers.openai.com/api/docs/models)
+
+ChatGPT plan receipts record reported token usage. The configured rate card values the reserved work for the broker ledger. Cash cost stays unknown in run summaries. Registered cost comparisons and router calibration require metered API profiles. Unregistered benchmarks can exercise the ChatGPT plan route.
+
 ### What the budget covers
 
 One USD equals 1,000,000 micro-USD. Rates are integer **micro-USD per million tokens**. Before a request leaves the broker it reserves the entire input allowance at the uncached rate plus the entire output allowance. The example reserves 72,000 tokens and 176,000 micro-USD (USD 0.176). The caller's turn and remaining run limits and the broker's shared balance must each cover that amount. Set limits large enough for concurrent reservations.
@@ -120,15 +176,15 @@ council gateway-check
 
 Compare the policy digest, ledger head, profile index, revision, expiry and maximum costs with the approved record. This authenticates the broker and checks its ledger. It makes zero provider requests. It cannot establish provider credentials, availability, quota or pricing.
 
-### Optional paid commissioning
+### Optional commissioning
 
-**This command authorizes one billable synthetic request.** Use it only with explicit spending approval, a confirmed profile index and an approved maximum in micro-USD. The probe uses its own one-turn budget within the shared broker limits. It writes its synthetic case, response, usage receipt and archive under `controller/probes/`. The example uses index 0 with a ceiling of USD 0.176.
+**This command authorizes one synthetic request that may use quota or incur a charge.** Use it only with explicit spending approval, a confirmed profile index and an approved maximum in micro-USD. The probe uses its own one-turn budget within the shared broker limits. It writes its synthetic case, response, usage receipt and archive under `controller/probes/`. The example uses index 0 with a ceiling of USD 0.176.
 
 ```sh
 node bin/council-gateway.ts probe "$COUNCIL_GATEWAY" 0 176000
 ```
 
-Require `passed: true` and one provider request. Match the request ID, revision, token categories, rate and received charge against provider records. Compare the local archive digest with the independent seal. Commission each authorized profile separately. Stop on any discrepancy. This command never runs during startup, health checks, setup or tests against a live provider.
+Require `passed: true` and one provider request. Match the request ID, revision and tokens against provider records. Verify plan usage or credited API billing against the approved account. Compare the local archive digest with the independent seal. Commission each authorized profile separately. Stop on any discrepancy. This command never runs during startup, health checks, setup or tests against a live provider.
 
 ### Make the connection available to T3
 
@@ -161,8 +217,14 @@ The export includes signed events, filenames, hashes, identifiers and metering m
 | --- | --- |
 | Lost archive acknowledgment | Run `council attest-archive /private/trial` with the original broker. Only the same verified manifest and full receipt set can be acknowledged again. No model call is repeated. |
 | Lost controller reply | Preserve the open reservation. Check the broker and provider records. A valid remote outcome may exist even if the controller cannot safely resume. Never edit a receipt or charge it as zero. |
-| Timeout, provider error without trusted usage, duplicate response ID, model drift or broker crash mid-turn | New paid requests stop on an unresolved broker reservation. The maximum remains reserved across restarts. Reconcile every ambiguous request, including rate-limit responses. No automatic replay. |
+| Confirmed temporary HTTP throttle | The broker records the denial and pauses dispatch for that account until the provider's retry time. Council schedules a bounded retry with extra jitter if the original deadline permits it. Other eligible accounts keep their own allowance. |
+| Confirmed subscription or spending cap | The broker records an account pause. Review the provider dashboard and verify allowance has reset or become available. With the service stopped, run `node bin/council-gateway.ts release-pause /var/lib/council-broker <account>` using the account shown by `audit`. Restart the service and resume the original run if it still has budget and time. Clearing a pause does not add funds or change credentials. |
+| Timeout, provider error without trusted usage, duplicate response ID, model drift or broker crash mid-turn | New paid requests stop on an unresolved broker reservation. The maximum remains reserved across restarts. Reconcile every ambiguous request, including ambiguous rate-limit responses. No automatic replay. |
 | Expiry, lost ledger or unresolved broker hold | Preserve the old deployment. Resolve the exposure independently. If continuation is approved, provision a new identity and ledger with only the remaining authorized budget and start a new trial. No reset endpoint exists. |
 | Compromised key, unexpected ledger head or unexplained discrepancy | Stop dispatch, disable service access, retain evidence and follow the [incident procedure](./SECURITY.md). |
 
 Only results independently reconciled with the provider and graded against private references can support a performance or spending claim. Retain failures, missing data and human review costs.
+
+### Retry policy sources
+
+Provider error bodies and headers decide whether a retry is justified. Anthropic's documented spend-cap response shares a 429 with temporary throttles. OpenAI subscription limits may apply at plan or app level. A failed stream can arrive after generation has started. Temporary pre-generation throttles with a documented retry time are eligible for the scheduler. A request with an uncertain outcome keeps its reserve. [Claude rate limits](https://platform.claude.com/docs/en/api/rate-limits), [OpenAI plan errors](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery), [AWS retry guidance](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel05-bp03.html)

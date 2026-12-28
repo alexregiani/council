@@ -9,7 +9,7 @@ Council runs a multi-provider review inside **T3 Code**. Reviewers work from a s
 ### Prerequisites
 - **Node.js `>= 22.18`** (uses native TypeScript stripping)
 - **[T3 Code](https://github.com/pingdotgg/t3code)** installed and running (CLI at `~/.t3/bin/t3`, or set `T3CODE_CLI_PATH`)
-- For direct T3 runs, at least **2 AI providers** signed in inside T3 Code (3+ from different model families recommended)
+- For direct T3 runs, at least **one authenticated provider instance**. It can supply multiple seats. Each seat needs a unique ID.
 - For the gateway, Node and OpenSSL on a trusted provisioning machine and separate API accounts for the approved model families
 - *(Optional)* macOS `textutil` for legacy `.doc` / `.rtf` / `.odt` files (`.docx`, `.xlsx`, `.xlsm`, `.xls`, `.ods`, `.pdf`, images, CSV, and code work cross-platform)
 
@@ -34,11 +34,31 @@ npm test
    ```
    Keep `cases/` private. Git ignores its contents. T3 agents may have access to other local files and connectors.
 
+## Live terminal dashboard
+
+[Open the Tribunal terminal walkthrough](./docs/tribunal-terminal.html) to replay setup, deliberation, recovery and benchmarks using screenshots from offline simulations.
+
+Run `council start <case>` in an interactive terminal. Council shows each active seat, model, round and elapsed time. Benchmarks, calibration and resume also display progress. Add `--live` for plain progress in a captured terminal or `--no-live` for regular output. Status uses standard error so reports and command JSON keep their existing output streams.
+
+From another terminal, use `council watch <case>` to follow the newest run or benchmark. Pass a run directory or `--run <stamp>` to select an older run. Add `--once` for one snapshot. Stopping the watcher does not stop the run.
+
+- **Next action** shows the deadline and time left, the next queued seat, and any known blocker. For gateway runs, Council checks whether the next queued turn fits the last recorded run, model and funding caps. Provider admission can still change. Paused runs show the retry time, retries used and affected seat when it can be identified.
+- **Result readiness** tracks reviewer coverage, pending checks and human sign-off separately from the run status. Benchmarks show completed arms, judge filings and outside judges. The gateway seal line verifies the signed manifest digest and receipts. Use `council verify-archive <run>` to also check the archived files.
+- **Run usage** shows verified input, output, cached and reasoning token counts when the provider receipt includes them. Direct T3 runs can show estimated context size from completed steps. Pending and unresolved reservations both reduce headroom. A rate-card amount is usage valued at configured prices. Council has no provider invoice data.
+- **Gateway allowances** show Council's actual remaining limits after reservations. This meter does not report the balance in a provider's dashboard.
+- **T3 subscriptions** use T3's cached account windows on CLI versions that support `t3 usage limits`. Each window shows the provider's remaining percentage, reset time and when it was checked. When a quota reading is missing, open **Usage → Limits** in T3 Code. Council displays quota percentages only when T3 reports them. A T3 account and the gateway's account can use different credentials. The seat list shows the requested tier, configured or receipted funding, and the returned model revision when recorded. An account label appears on a seat only when T3 explicitly links one reading to that instance. [T3 usage documentation](https://github.com/pingdotgg/t3code/blob/main/docs/user/usage.md#read-usage-from-the-cli)
+
+## Subscriptions, APIs and seat counts
+
+For low-risk, nonconfidential reviews, Council uses the provider instances already configured in T3 when the checkout has no gateway configured. T3 handles authentication, so a signed-in subscription instance uses its subscription allowance. An API-key instance follows its API billing. Council does not require separate broker keys for these runs.
+
+A single provider instance can fill two to five reviewer seats. Use a unique `id` for each seat in `seats.json` or a roster passed with `--seats-file`. Seats can share the same `instance` and use different available models or different roles with the same model. Preview with `council plan <case> --rotation fixed` to keep the selected lineup. Seats on the same account share its limits. Strict rotation and holdout schedules require distinct recognized model families.
+
 ## Protected runs from T3 Code
 
 Run `npm run test:gateway` for the offline integration suite. It uses temporary identities, loopback HTTPS and simulated vendor responses. Run `node bin/council-gateway.ts help` for the administrative commands.
 
-The [gateway guide](./GATEWAY.md) covers provisioning, model and rate approval, a paid synthetic check and evidence verification. Keep using `$council` in T3. The gateway sends staged text to the OpenAI, Anthropic, Google and xAI APIs using broker credentials. Provider subscriptions, T3 tools and web search are unavailable on this path. In T3, `$council gateway-check` checks the enrolled connection without spending provider quota.
+The [gateway guide](./GATEWAY.md) covers provisioning, model and rate approval, a paid synthetic check and evidence verification. Keep using `$council` in T3. The gateway sends staged text to approved providers using broker credentials. It supports official ChatGPT plan authorization and approved subscription-funded Claude and Gemini API accounts. Use T3 sign-ins for direct reviews. Tools and web search are disabled on the gateway. In T3, `$council gateway-check` checks the enrolled connection without spending provider quota.
 
 ## How Council chooses models
 

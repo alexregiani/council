@@ -15,6 +15,8 @@ import {
   type Request,
   type Turn,
 } from "./gateway-protocol.ts";
+import { fundingProviders, isFunding, type Funding } from "./gateway-funding.ts";
+import { classifyAdmission } from "./gateway-admission.ts";
 import type { Meter } from "./control.ts";
 export const keyNames = {
   openai: "OPENAI_API_KEY",
@@ -25,6 +27,7 @@ export const keyNames = {
 type Provider = keyof typeof keyNames;
 export type Profile = {
   provider: Provider;
+  funding?: Funding;
   instance: string;
   model: string;
   options: Record<string, string>;
@@ -70,6 +73,7 @@ export function envelope(p: Profile) {
 export function validateProfile(p: Profile) {
   const fields = new Set([
     "provider",
+    "funding",
     "instance",
     "model",
     "options",
@@ -87,6 +91,7 @@ export function validateProfile(p: Profile) {
     p &&
       Object.keys(p).every((k) => fields.has(k)) &&
       Object.hasOwn(keyNames, p.provider) &&
+      (p.funding === undefined || (isFunding(p.funding) && fundingProviders[p.funding] === p.provider)) &&
       id(p.instance) &&
       id(p.model) &&
       /^[a-z0-9][a-z0-9._-]*$/i.test(p.model) &&
@@ -116,6 +121,19 @@ export function validateProfile(p: Profile) {
       ),
     "Unsupported model options.",
   );
+  if (p.funding === "chatgpt-plan") {
+    // The plan endpoint does not accept max_output_tokens. Reserve at least the
+    // full published 128,000-token model maximum, including reasoning.
+    const supported = ["gpt-6.3-astra", "gpt-6.2-sol"];
+    requireThat(
+      supported.includes(p.model) &&
+        (p.revision === p.model || p.revision.startsWith(p.model + "-")) &&
+        p.maxOutputTokens === 128000 &&
+        p.outputLimit >= 128000 &&
+        !!p.options.reasoningEffort,
+      "ChatGPT plan profiles need an approved model and the full 128,000-token output reservation.",
+    );
+  }
 }
 
 type RouteRequest = {
@@ -157,17 +175,69 @@ export const send: Transport = (tx, signal) =>
         headers: { "Content-Type": "application/json", "Content-Length": payload.length, ...tx.headers },
       },
       (res) => {
+        const stream = tx.body.stream === true;
         if (res.statusCode !== 200) {
-          res.destroy();
-          reject(new Error("Unconfirmed provider request."));
+          if (res.statusCode !== 429) {
+            res.destroy();
+            reject(new Error("Unconfirmed provider request."));
+            return;
+          }
+          bounded(res, 32 * 1024)
+            .then((text) => {
+              throw (
+                classifyAdmission(tx.url.hostname, stream, 429, res.headers, text) ??
+                new Error("Unconfirmed provider request.")
+              );
+            })
+            .catch(reject);
           return;
         }
-        bounded(res, REPLY_LIMIT).then(JSON.parse).then(resolve, reject);
+        if (stream && !res.headers["content-type"]?.startsWith("text/event-stream")) {
+          res.destroy();
+          reject(new Error("Unconfirmed ChatGPT response format."));
+          return;
+        }
+        bounded(res, REPLY_LIMIT)
+          .then(stream ? completedStream : JSON.parse)
+          .then(resolve, reject);
       },
     );
     req.on("error", reject);
     req.end(payload);
   });
+
+// Read only complete SSE events. A dropped stream or an error never supplies
+// evidence of a billing outcome. Usage and output must share one terminal event.
+export function completedStream(body: string) {
+  const frames = body.split(/\r?\n\r?\n/);
+  frames.pop(); // A frame without a terminating blank line was cut off.
+  let terminal: unknown;
+  let seenDone = false;
+  for (const frame of frames) {
+    const data = frame
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).replace(/^ /, ""))
+      .join("\n");
+    if (!data) continue;
+    requireThat(!seenDone, "Unexpected event after the stream closed.");
+    if (data === "[DONE]") {
+      seenDone = true;
+      continue;
+    }
+    const event = JSON.parse(data);
+    requireThat(event && typeof event.type === "string", "Invalid ChatGPT event.");
+    if (event.type === "error") throw new Error("Unconfirmed ChatGPT response.");
+    if (["response.completed", "response.incomplete", "response.failed"].includes(event.type)) {
+      requireThat(!terminal && event.response?.status === event.type.slice(9), "Invalid ChatGPT terminal event.");
+      terminal = event.response;
+    } else {
+      requireThat(!terminal, "Unexpected event after the ChatGPT result.");
+    }
+  }
+  requireThat(terminal, "Missing final ChatGPT usage event.");
+  return terminal;
+}
 
 export type History = { assignment: string; submission: unknown }[];
 const instructions =
@@ -202,6 +272,19 @@ export function transmission(p: Profile, q: Request, history: History, key: stri
           candidateCount: 1,
           ...(options.thought_level ? { thinkingConfig: { thinkingLevel: options.thought_level.toUpperCase() } } : {}),
         },
+      },
+    };
+  if (p.funding === "chatgpt-plan")
+    return {
+      url: new URL("https://api.openai.com/v1/responses"),
+      headers: { authorization: "Bearer " + key, accept: "text/event-stream" },
+      body: {
+        model,
+        store: false,
+        stream: true,
+        instructions,
+        input: [{ role: "user", content: input }],
+        reasoning: { effort: options.reasoningEffort },
       },
     };
   return {
@@ -335,7 +418,8 @@ export function decode(p: Profile, q: Request, raw: unknown): { turn: Turn; rece
     enforced: true,
     actualModel: reported,
     revision: reported,
-    billingBasis: "metered",
+    billingBasis: p.funding === "chatgpt-plan" ? "subscription" : "metered",
+    ...(p.funding ? { funding: p.funding } : {}),
     rateCard: p.rateCard,
     ...usage,
     costMicroUsd: charge(p, usage),

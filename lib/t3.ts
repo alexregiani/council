@@ -150,15 +150,24 @@ export const ask = async <A>(
     const admission=admit(context,seat,message);
     const end = begin?.(args[1] === "start" ? "start" : "send", continuation, message,admission.id);
     let outcome = "transport_error";
+    let transportFailure: unknown;
     try {
       const turn = gateway
         ? await admission.invoke<Turn>({schema,thread:args[1]==="start"?null:args[2]})
         : await data<Turn>(args, message, Math.max(1,Math.min(3600000,admission.deadline-Date.now())));
       outcome = turn.status === "completed" && turn.output === undefined ? "missing_output" : turn.status;
       return turn;
+    } catch (error) {
+      transportFailure = error;
+      throw error;
     } finally {
       try {admission.close(outcome);}
-      catch(error) {end?.("control_error");throw error;}
+      catch(error) {
+        end?.("control_error");
+        if (transportFailure instanceof Error && error instanceof Error && gateway)
+          throw new Error(error.message + " " + transportFailure.message);
+        throw error;
+      }
       end?.(outcome);
     }
   };

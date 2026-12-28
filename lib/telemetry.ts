@@ -146,7 +146,9 @@ export const computeMergedActiveMs = (intervals: readonly { startMs: number; end
   return total;
 };
 
+export type QueuedTurn = { step: string; seat: Seat };
 export type PersistedRawTelemetry = {
+  queued?: (QueuedTurn & { queuedAtMs: number })[];
   dispatches?: Dispatch[];
   invocation?: number;
   dispatchCoveragePartial?: boolean;
@@ -172,6 +174,7 @@ export class TelemetryRecorder {
       if (!Array.isArray(this.data.steps)) throw new Error("Malformed telemetry checkpoint");
       if (!this.data.dispatches && this.data.steps.length) this.data.dispatchCoveragePartial = true;
       this.data.invocation = (this.data.invocation ?? 1) + 1;
+      delete this.data.queued;
     } else {
       this.data = {
         runStartedAtMs: Date.now(),
@@ -188,6 +191,18 @@ export class TelemetryRecorder {
     this.writeFn(this.filePath, JSON.stringify(this.data, null, 2));
   }
 
+  queue(entries: QueuedTurn[]) {
+    if (!entries.length) return () => {};
+    const queued = entries.map(entry => ({ ...entry, queuedAtMs: Date.now() }));
+    (this.data.queued ??= []).push(...queued);
+    this.flush();
+    return () => {
+      this.data.queued = this.data.queued?.filter(entry => !queued.includes(entry));
+      if (!this.data.queued?.length) delete this.data.queued;
+      this.flush();
+    };
+  }
+
   dispatch(step: string, seat: Seat, validation = false) {
     return (operation: "start" | "send", continuation: boolean, message: string, dispatchId?:string) => {
       const event: Dispatch = {
@@ -198,6 +213,7 @@ export class TelemetryRecorder {
         promptChars: message.length, promptBytes: Buffer.byteLength(message),
         providerRequests: null, billedTokens: null, cost: null,
       };
+      if (this.data.queued) this.data.queued = this.data.queued.filter(entry => entry.step !== step || entry.seat.id !== seat.id);
       (this.data.dispatches ??= []).push(event);
       this.flush();
       return (status: string) => {

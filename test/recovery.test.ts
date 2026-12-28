@@ -147,3 +147,11 @@ test("retry hints include structured Google delays, fractional seconds and HTTP 
   assert.equal(resetTime("Retry-After: 250ms", now), now + 250);
   assert.equal(resetTime("Retry-After: Fri, 02 Jan 2026 22:12:00 GMT", now), now + 720000);
 });
+
+test("a known reset after the original execution deadline is never queued", async t => {
+  const { dir, read, fail } = fixture(t);
+  mkdirSync(join(dir, "control"));
+  writeFileSync(join(dir, "control", "policy.json"), JSON.stringify({ deadline: Date.now() + 10000 }));
+  await assert.rejects(withRecovery(dir, false, false, fail), /Manual review needed/);
+  assert.equal(read().nextAt, undefined);
+});
